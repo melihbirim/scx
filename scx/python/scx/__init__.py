@@ -28,7 +28,7 @@ from typing import Iterator, Optional, Union
 import numpy as np
 
 __all__ = ["encode", "decode", "info", "encode_webp", "SequenceWriter", "SequenceReader", "StreamEncoder", "ScxError"]
-__version__ = "0.3.2"
+__version__ = "0.3.3"
 
 _OK, _ERR_ARG, _ERR_CORRUPT, _ERR_INTERNAL, _END = 0, 1, 2, 3, 4
 
