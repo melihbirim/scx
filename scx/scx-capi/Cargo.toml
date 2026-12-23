@@ -1,0 +1,13 @@
+[package]
+name = "scx-capi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "scx"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+scx-core = { path = "../scx-core" }
+scx-webp = { path = "../scx-webp" }

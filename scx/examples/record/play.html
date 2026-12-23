@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SCX recording</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; background: #111; color: #ddd; font: 13px/1.4 system-ui, sans-serif; }
+  header { display: flex; gap: 14px; align-items: center; padding: 8px 12px; background: #1b1b1b; border-bottom: 1px solid #333; flex-wrap: wrap; }
+  header b { color: #fff; }
+  .v { font-variant-numeric: tabular-nums; color: #fff; }
+  #status.bad { color: #f77; }
+  #pos { flex: 1; min-width: 200px; }
+  main { padding: 12px; }
+  canvas { display: block; max-width: 100%; height: auto; background: #000; box-shadow: 0 0 0 1px #333; }
+</style>
+</head>
+<body>
+<header>
+  <b>SCX recording</b>
+  <input type="file" id="files" multiple accept=".scxq,.json">
+  <button id="play" disabled>Play</button>
+  <select id="speed"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select>
+  <input type="range" id="pos" min="0" max="0" value="0" disabled>
+  <span class="v" id="where">–</span>
+  <span id="status">pick run.scxq and run.scxq.json, or open play.html?src=run.scxq</span>
+</header>
+<main><canvas id="screen" width="16" height="9"></canvas></main>
+<script type="module">
+import { ScxDecoder, ScxSequence } from "./scx.js";
+
+const $ = id => document.getElementById(id);
+const canvas = $("screen"), ctx = canvas.getContext("2d");
+const dec = await ScxDecoder.load("scx_wasm.wasm");
+let seq = { length: 0 }, times = [], shown = -1, timer = 0, start = 0;
+
+function setStatus(text, bad = false) { $("status").textContent = text; $("status").className = bad ? "bad" : ""; }
+
+function show(k) {
+  const r = seq.frame(k);
+  if (canvas.width !== r.width || canvas.height !== r.height) { canvas.width = r.width; canvas.height = r.height; }
+  ctx.putImageData(new ImageData(r.rgba, r.width, r.height), 0, 0);
+  shown = k;
+  $("pos").value = k;
+  $("where").textContent = `${times[k].toFixed(1)} s / ${times[times.length - 1].toFixed(1)} s · frame ${k + 1} of ${seq.length}`;
+}
+
+function stop() { clearTimeout(timer); timer = 0; $("play").textContent = "Play"; }
+
+// Frames are due at fixed times after play was pressed, so decoding time does not add up.
+function step() {
+  if (shown + 1 >= seq.length) return stop();
+  const due = start + times[shown + 1] * 1000 / Number($("speed").value);
+  timer = setTimeout(() => { show(shown + 1); step(); }, Math.max(0, due - performance.now()));
+}
+
+function play() {
+  if (shown + 1 >= seq.length) show(0);
+  start = performance.now() - times[shown] * 1000 / Number($("speed").value);
+  $("play").textContent = "Pause"; step();
+}
+
+function open(bytes, meta) {
+  stop();
+  const b = new Uint8Array(bytes);
+  seq = new ScxSequence(dec, b);
+  // without the .json of frame times, one frame a second
+  times = meta?.times?.length === seq.length ? meta.times : Array.from({ length: seq.length }, (_, k) => k);
+  shown = -1;
+  $("pos").max = seq.length - 1; $("pos").disabled = $("play").disabled = false;
+  setStatus(`${(b.length / 1e6).toFixed(2)} MB, ${(b.length / seq.length / 1000).toFixed(1)} KB a frame`);
+  show(0);
+}
+
+$("play").onclick = () => timer ? stop() : play();
+$("speed").onchange = () => { if (timer) { stop(); play(); } };
+$("pos").oninput = e => { stop(); show(Number(e.target.value)); };
+$("files").onchange = async e => {
+  const fs = [...e.target.files], rec = fs.find(f => f.name.endsWith(".scxq")), js = fs.find(f => f.name.endsWith(".json"));
+  if (!rec) return setStatus("pick a .scxq file", true);
+  try { open(await rec.arrayBuffer(), js ? JSON.parse(await js.text()) : null); } catch (err) { setStatus(err.message, true); }
+};
+
+const src = new URLSearchParams(location.search).get("src");
+if (src) {
+  try {
+    const rec = await fetch(src);
+    if (!rec.ok) throw new Error(`${src}: HTTP ${rec.status}`);
+    const js = await fetch(src + ".json");
+    open(await rec.arrayBuffer(), js.ok ? await js.json() : null);
+  } catch (err) { setStatus(err.message, true); }
+}
+window.scxPlayer = { show, count: () => seq.length, times: () => times };  // read by tests
+</script>
+</body>
+</html>

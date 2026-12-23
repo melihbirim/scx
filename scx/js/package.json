@@ -1,0 +1,20 @@
+{
+  "name": "scx-codec",
+  "version": "0.3.1",
+  "description": "Fast lossless WebP encoder and SCX screenshot codec in WebAssembly, for browsers and Node",
+  "type": "module",
+  "main": "./scx.js",
+  "types": "./scx.d.ts",
+  "exports": {
+    ".": { "types": "./scx.d.ts", "default": "./scx.js" },
+    "./scx_wasm.wasm": "./scx_wasm.wasm"
+  },
+  "files": ["scx.js", "scx.d.ts", "scx_wasm.wasm", "README.md", "LICENSE"],
+  "sideEffects": false,
+  "engines": { "node": ">=18" },
+  "scripts": { "test": "node test.mjs" },
+  "keywords": ["webp", "lossless", "encoder", "wasm", "webassembly", "screenshot", "image", "codec"],
+  "license": "BSD-3-Clause",
+  "repository": { "type": "git", "url": "git+https://github.com/melihbirim/scx.git", "directory": "scx/js" },
+  "homepage": "https://github.com/melihbirim/scx#readme"
+}

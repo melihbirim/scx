@@ -1,0 +1,16 @@
+[package]
+name = "scx-cli"
+description = "SCX command line tool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "scx"
+path = "src/main.rs"
+
+[dependencies]
+scx-core = { path = "../scx-core" }
+png = "0.17"
+scx-webp = { path = "../scx-webp" }
+image-webp = "0.2"

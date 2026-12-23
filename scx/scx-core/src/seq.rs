@@ -1,0 +1,369 @@
+//! Screenshot sequences (format SCXQ): frames coded against the previous frame, with a keyframe
+//! every `key_interval` frames so any frame decodes from at most `key_interval` frames.
+//!
+//! "SCXQ" | u32 frame count N | u32 key_interval | N x u32 frame length | N frames (SCX7 each)
+//! A frame whose SCX7 header has the reference flag set needs the previous frame decoded first;
+//! it may also reuse that frame's palette and tables.
+//! Frames are all the same size and channel count.
+//!
+//! Group mode (format SCXG), for finished runs: up to `group` frames are stacked into one tall SCX7
+//! image, so a frame can copy from every earlier frame of its group, and they share one palette and
+//! one set of tables. Smaller, but a group is held in memory by the encoder and the decoder, and
+//! any frame decodes with its whole group.
+//!
+//! "SCXG" | u32 frame count N | u32 group | u32 frame height | ceil(N / group) x u32 block length |
+//! blocks (SCX7 images, each `group` frames high, the last one what is left)
+
+use crate::{decode_frame_ctx, encode_frame_ctx, encode_pixels, info, needs_reference, FrameCtx, Image, Options};
+
+const SEQ_MAGIC: &[u8; 4] = b"SCXQ";
+const GROUP_MAGIC: &[u8; 4] = b"SCXG";
+/// Most pixels in a block of more than one frame (60 frames of 1080p are half of it).
+const MAX_BLOCK_PIXELS: usize = 1 << 28;
+
+/// Frames of `w` x `h` that fit in one block (an SCX7 image has at most 65535 rows).
+fn max_group(w: usize, h: usize) -> usize {
+    (65535 / h).min(MAX_BLOCK_PIXELS / (w * h)).max(1)
+}
+
+/// Live encoder: each frame in, its coded SCX7 frame out, nothing kept but the previous frame.
+/// For streaming (send each frame as it is coded); a key frame comes every `key_interval` frames
+/// or when asked for (e.g. when a viewer joins). Decode each frame in order with
+/// `decode_frame_ctx`.
+pub struct StreamEncoder {
+    w: usize,
+    h: usize,
+    ch: usize,
+    key: usize,
+    opt: Options,
+    prev: Vec<u8>,
+    ctx: Option<FrameCtx>,
+    since_key: usize,
+    out: Vec<u8>,
+}
+
+impl StreamEncoder {
+    /// Frames are `w*h*channels` bytes, packed. `key_interval` = 1 codes every frame alone.
+    pub fn new(w: usize, h: usize, channels: usize, key_interval: usize, opt: &Options) -> Result<StreamEncoder, String> {
+        if w == 0 || h == 0 || w > 65535 || h > 65535 || !(1..=4).contains(&channels) {
+            return Err("bad frame size or channel count".into());
+        }
+        Ok(StreamEncoder { w, h, ch: channels, key: key_interval.max(1), opt: opt.clone(), prev: Vec::new(), ctx: None, since_key: 0, out: Vec::new() })
+    }
+
+    /// Code one frame (a key frame when `force_key`, the first frame, or every key_interval);
+    /// returns the coded frame, valid until the next call.
+    pub fn encode(&mut self, px: &[u8], force_key: bool) -> Result<&[u8], String> {
+        if px.len() != self.w * self.h * self.ch {
+            return Err("frame size does not match the stream".into());
+        }
+        let key = force_key || self.prev.is_empty() || self.since_key >= self.key;
+        let reference = if key { None } else { Some(&self.prev[..]) };
+        let (out, _, c) = encode_frame_ctx(px, reference, self.ctx.as_ref(), self.w, self.h, self.ch, &self.opt);
+        self.ctx = Some(c);
+        self.since_key = if key { 1 } else { self.since_key + 1 };
+        self.prev.clear();
+        self.prev.extend_from_slice(px);
+        self.out = out;
+        Ok(&self.out)
+    }
+}
+
+/// Encoder for an SCXQ file: add frames as they are captured, then `finish` for the file. Holds
+/// the previous frame's pixels (group mode: the group's) and the coded frames (small) until then.
+pub struct SeqEncoder {
+    s: StreamEncoder,
+    coded: Vec<Vec<u8>>,
+    n: usize,
+    /// frames per block; 0 = each frame coded on its own (SCXQ)
+    group: usize,
+    pending: Vec<u8>,
+}
+
+impl SeqEncoder {
+    /// Frames are `w*h*channels` bytes, packed. `key_interval` = 1 codes every frame alone.
+    pub fn new(w: usize, h: usize, channels: usize, key_interval: usize, opt: &Options) -> Result<SeqEncoder, String> {
+        Ok(SeqEncoder { s: StreamEncoder::new(w, h, channels, key_interval, opt)?, coded: Vec::new(), n: 0, group: 0, pending: Vec::new() })
+    }
+
+    /// Group mode: blocks of `group` frames (fewer when that many do not fit in one block).
+    pub fn grouped(w: usize, h: usize, channels: usize, group: usize, opt: &Options) -> Result<SeqEncoder, String> {
+        let mut e = SeqEncoder::new(w, h, channels, 1, opt)?;
+        e.group = group.clamp(1, max_group(w, h));
+        e.s.opt.frame_rows = h;
+        Ok(e)
+    }
+
+    fn flush(&mut self) {
+        let rows = self.pending.len() / (self.s.w * self.s.ch);
+        self.coded.push(encode_pixels(&self.pending, self.s.w, rows, self.s.ch, &self.s.opt).0);
+        self.pending.clear();
+    }
+
+    /// Code one frame; returns its coded size in bytes (group mode: the block's size when this frame
+    /// completes one, else 0).
+    pub fn add(&mut self, px: &[u8]) -> Result<usize, String> {
+        if self.n >= u32::MAX as usize {
+            return Err("too many frames".into());
+        }
+        if self.group > 0 {
+            if px.len() != self.s.w * self.s.h * self.s.ch {
+                return Err("frame size does not match the stream".into());
+            }
+            self.pending.extend_from_slice(px);
+            self.n += 1;
+            if self.pending.len() < self.group * px.len() {
+                return Ok(0);
+            }
+            self.flush();
+            return Ok(self.coded.last().map_or(0, |c| c.len()));
+        }
+        let c = self.s.encode(px, false)?.to_vec();
+        let n = c.len();
+        self.coded.push(c);
+        self.n += 1;
+        Ok(n)
+    }
+
+    /// Frames added so far.
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// The SCXQ file (group mode: SCXG).
+    pub fn finish(mut self) -> Vec<u8> {
+        if !self.pending.is_empty() {
+            self.flush();
+        }
+        let mut out = Vec::with_capacity(16 + 4 * self.coded.len() + self.coded.iter().map(|c| c.len()).sum::<usize>());
+        out.extend_from_slice(if self.group > 0 { GROUP_MAGIC } else { SEQ_MAGIC });
+        out.extend_from_slice(&(self.n as u32).to_le_bytes());
+        out.extend_from_slice(&(if self.group > 0 { self.group } else { self.s.key } as u32).to_le_bytes());
+        if self.group > 0 {
+            out.extend_from_slice(&(self.s.h as u32).to_le_bytes());
+        }
+        for c in &self.coded {
+            out.extend_from_slice(&(c.len() as u32).to_le_bytes());
+        }
+        for c in &self.coded {
+            out.extend_from_slice(c);
+        }
+        out
+    }
+}
+
+/// Encode `frames` (each `w*h*channels` bytes). `key_interval` = 1 codes every frame alone.
+pub fn encode_sequence(frames: &[&[u8]], w: usize, h: usize, channels: usize, key_interval: usize, opt: &Options) -> Vec<u8> {
+    let mut e = SeqEncoder::new(w, h, channels, key_interval, opt).expect("bad sequence parameters");
+    for f in frames {
+        e.add(f).expect("frame size does not match");
+    }
+    e.finish()
+}
+
+/// A file's index.
+struct Index {
+    /// byte range of every coded frame (SCXQ) or block (SCXG)
+    ranges: Vec<(usize, usize)>,
+    frames: usize,
+    /// frames per block and frame height; 0 = SCXQ
+    group: usize,
+    h: usize,
+}
+
+fn read_index(data: &[u8]) -> Result<Index, String> {
+    let grouped = data.len() >= 16 && &data[..4] == GROUP_MAGIC;
+    if !grouped && (data.len() < 12 || &data[..4] != SEQ_MAGIC) {
+        return Err("not an SCXQ sequence".into());
+    }
+    let u = |p: usize| u32::from_le_bytes(data[p..p + 4].try_into().unwrap()) as usize;
+    let frames = u(4);
+    let (group, h, start) = if grouped { (u(8), u(12), 16) } else { (0, 0, 12) };
+    if grouped && (group == 0 || h == 0) {
+        return Err("bad sequence header".into());
+    }
+    let n = if grouped { frames.div_ceil(group) } else { frames };
+    let idx_end = n.checked_mul(4).and_then(|x| x.checked_add(start)).ok_or("bad frame count")?;
+    if idx_end > data.len() {
+        return Err("truncated sequence index".into());
+    }
+    let mut pos = idx_end;
+    let mut ranges = Vec::with_capacity(n);
+    for k in 0..n {
+        let end = pos.checked_add(u(start + 4 * k)).filter(|&e| e <= data.len()).ok_or("truncated sequence")?;
+        ranges.push((pos, end));
+        pos = end;
+    }
+    if pos != data.len() {
+        return Err("trailing bytes after sequence".into());
+    }
+    Ok(Index { ranges, frames, group, h })
+}
+
+/// The coded frames of a sequence, in order (check each with `crate::info` before decoding
+/// untrusted input). Not for group mode, whose frames are not coded one by one: use `SeqDecoder`.
+pub fn frames(data: &[u8]) -> Result<Vec<&[u8]>, String> {
+    let ix = read_index(data)?;
+    if ix.group > 0 {
+        return Err("a grouped sequence has no single coded frames".into());
+    }
+    Ok(ix.ranges.into_iter().map(|(a, b)| &data[a..b]).collect())
+}
+
+/// Number of frames in a sequence.
+pub fn sequence_len(data: &[u8]) -> Result<usize, String> {
+    Ok(read_index(data)?.frames)
+}
+
+/// Frame-by-frame decoder over a sequence held in memory. `next` steps forward; `frame(k)` jumps
+/// (decoding from the nearest earlier key frame, or onward from the current frame when that is
+/// closer). Holds one decoded frame; in group mode also the group it is in.
+pub struct SeqDecoder<'a> {
+    data: &'a [u8],
+    ix: Index,
+    threads: usize,
+    /// (width, height, channels) of every frame
+    pub dims: (usize, usize, usize),
+    pos: usize, // frames decoded so far in the current chain = index of the next frame
+    cur: Option<Image>,
+    ctx: Option<FrameCtx>,
+    block: Option<(usize, Vec<u8>)>, // group mode: the decoded group and its number
+}
+
+impl<'a> SeqDecoder<'a> {
+    /// Reads the index and the first frame's header; checks that every frame header has the same
+    /// size and channels (check `dims` before decoding untrusted input).
+    pub fn new(data: &'a [u8], threads: usize) -> Result<SeqDecoder<'a>, String> {
+        let ix = read_index(data)?;
+        let mut dims = (0, 0, 0);
+        for (k, &(a, b)) in ix.ranges.iter().enumerate() {
+            let mut d = info(&data[a..b])?;
+            if ix.group > 0 {
+                let m = ix.group.min(ix.frames - k * ix.group);
+                if ix.h.checked_mul(m) != Some(d.1) || needs_reference(&data[a..b]) {
+                    return Err("block does not match the sequence header".into());
+                }
+                if m > 1 && d.0 * d.1 > MAX_BLOCK_PIXELS {
+                    return Err("block too large".into());
+                }
+                d.1 = ix.h;
+            }
+            if k == 0 {
+                dims = d;
+            } else if d != dims {
+                return Err("frame size changed inside a sequence".into());
+            }
+        }
+        Ok(SeqDecoder { data, ix, threads: threads.max(1), dims, pos: 0, cur: None, ctx: None, block: None })
+    }
+
+    pub fn len(&self) -> usize {
+        self.ix.frames
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ix.frames == 0
+    }
+
+    /// Index of the next frame `next` returns.
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    fn step(&mut self) -> Result<(), String> {
+        if self.ix.group > 0 {
+            let (g, k) = (self.pos / self.ix.group, self.pos % self.ix.group);
+            if self.block.as_ref().map(|b| b.0) != Some(g) {
+                self.block = None; // before decoding the next one: never two groups in memory
+                let (a, b) = self.ix.ranges[g];
+                self.block = Some((g, decode_frame_ctx(&self.data[a..b], None, None, self.threads)?.0.data));
+            }
+            let (w, h, ch) = self.dims;
+            let px = &self.block.as_ref().unwrap().1[k * w * h * ch..(k + 1) * w * h * ch];
+            let mut data = self.cur.take().map_or(Vec::new(), |c| c.data);
+            data.clear();
+            data.extend_from_slice(px);
+            self.cur = Some(Image { width: w, height: h, channels: ch, data });
+            self.pos += 1;
+            return Ok(());
+        }
+        let (a, b) = self.ix.ranges[self.pos];
+        let f = &self.data[a..b];
+        let reference = if needs_reference(f) { self.cur.as_ref().map(|p| &p.data[..]) } else { None };
+        let (img, c) = decode_frame_ctx(f, reference, self.ctx.as_ref(), self.threads)?;
+        self.cur = Some(img);
+        self.ctx = Some(c);
+        self.pos += 1;
+        Ok(())
+    }
+
+    /// The next frame, or None after the last.
+    pub fn next(&mut self) -> Result<Option<&Image>, String> {
+        if self.pos >= self.ix.frames {
+            return Ok(None);
+        }
+        if let Err(e) = self.step() {
+            self.reset();
+            return Err(e);
+        }
+        Ok(self.cur.as_ref())
+    }
+
+    /// Frame `k`; afterwards `next` returns frame k + 1.
+    pub fn frame(&mut self, k: usize) -> Result<&Image, String> {
+        if k >= self.ix.frames {
+            return Err("frame index out of range".into());
+        }
+        let mut s = k;
+        while self.ix.group == 0 && needs_reference(&self.data[self.ix.ranges[s].0..self.ix.ranges[s].1]) {
+            if s == 0 {
+                return Err("first frame needs a reference".into());
+            }
+            s -= 1;
+        }
+        // continue from the current frame when it lies in the same chain at or before k
+        if self.ix.group > 0 {
+            self.pos = k; // step keeps the group when k is in it
+        } else if !(self.cur.is_some() && self.pos > s && self.pos <= k + 1) {
+            self.reset();
+            self.pos = s;
+        }
+        while self.pos <= k {
+            if let Err(e) = self.step() {
+                self.reset();
+                return Err(e);
+            }
+        }
+        Ok(self.cur.as_ref().unwrap())
+    }
+
+    fn reset(&mut self) {
+        self.cur = None;
+        self.ctx = None;
+        self.block = None;
+        self.pos = 0;
+    }
+}
+
+/// Decode every frame, calling `sink` with each in order (only two frames are held at a time; in
+/// group mode one group and one frame).
+pub fn decode_sequence(data: &[u8], threads: usize, mut sink: impl FnMut(usize, &Image)) -> Result<(), String> {
+    let mut d = SeqDecoder::new(data, threads)?;
+    let mut k = 0;
+    while let Some(img) = d.next()? {
+        sink(k, img);
+        k += 1;
+    }
+    Ok(())
+}
+
+/// Decode frame `k` alone: decodes from the nearest earlier frame that needs no reference (group
+/// mode: the group it is in).
+pub fn decode_sequence_frame(data: &[u8], k: usize, threads: usize) -> Result<Image, String> {
+    let mut d = SeqDecoder::new(data, threads)?;
+    Ok(d.frame(k)?.clone())
+}

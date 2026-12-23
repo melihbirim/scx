@@ -1,0 +1,117 @@
+# scx-codec
+
+Lossless codec for screenshots and screenshot sequences, plus a fast lossless WebP encoder.
+numpy in and out.
+
+```sh
+pip install scx-codec   # Linux x86_64/aarch64, macOS arm64/x86_64, Windows x64
+```
+
+**Alpha.** The format may change. A 0.x file may not decode with the next release. Keep
+originals until 1.0.
+
+**Use 0.3.1 or later.** Older versions can write an `.scx` or `.scxq` file that nothing can decode, without an
+error: about 1 in 1,000 desktop screenshots. Good files written by them still read fine.
+
+## Images
+
+```python
+import scx
+
+data = scx.encode(img)                            # uint8 (h, w) or (h, w, 1..4)
+img2 = scx.decode(data)                           # bit-exact
+webp = scx.encode_webp(img, level=1, threads=4)   # standard lossless WebP, levels 0-4
+```
+
+## Sequences
+
+Screenshots of one size: agent runs, test runs, screen recordings. Each frame is coded
+against the previous one. ~58 KB per 1080p frame (~4.5 KB for one app window): 5x smaller
+than one lossless WebP per screenshot, about the size of animated WebP.
+
+```python
+with scx.SequenceWriter("run.scxq", key_interval=60) as w:
+    for shot in shots:
+        w.add(shot)
+
+r = scx.SequenceReader("run.scxq")
+r[17], r[-1]                                      # random access from nearest key frame
+for frame in r: ...
+```
+
+For finished runs, `group=60` codes up to 60 frames together. ~46 KB per 1080p frame: 6x smaller
+than one WebP per screenshot. The group's pixels stay in memory (60 frames of 1080p: 373 MB), here
+(1.2x that, up to 2.7x with many photos) and in the reader. Versions up to 0.2.1 can't read these files.
+
+```python
+with scx.SequenceWriter("run.scxq", group=60) as w: ...
+r = scx.SequenceReader("run.scxq")                # reads both kinds
+```
+
+## Packing agent runs
+
+```sh
+pip install "scx-codec[pillow]"
+scx pack runs/                # runs/a/*.png -> runs/a.scxq and runs/a.scxq.json
+scx pack runs/ -o packed/     # the same tree somewhere else
+```
+
+One file per folder of PNGs, in step order (`step_10` after `step_2`). Every frame is read back and
+compared with its PNG before the file is written in place. PNGs are never changed or deleted. A PNG
+it can't keep exactly (16-bit, animated, broken) fails that run and leaves nothing behind.
+
+The `.json` maps names to frames:
+
+```python
+images = json.load(open("runs/a.scxq.json"))["images"]
+# [{"name": "step_1.png", "file": "a.scxq", "frame": 0}, ...]
+```
+
+A run whose screen size changes gets one file per size (`a.scxq`, `a.part2.scxq`).
+
+## Recording a browser
+
+```python
+from scx.record import Recorder                   # needs Pillow; a Chromium page, Playwright sync API
+
+with Recorder(page, "run.scxq"):                  # written on exit, also when the block raises
+    page.goto("https://example.com")
+    page.click("text=More information")
+```
+
+One frame per screen change, pixel-exact, at most `max_fps` a second (default 5); frame times in
+`run.scxq.json`. One minute of a chat with streaming text at 720p: 0.5 MB, against 1.6 MB for lossy
+H.264 (x264 veryfast) and 54 MB for the PNG frames Chrome sends. On pages with photos or maps
+lossy video is smaller (REPORT.md). Script and browser player: `examples/record` in the repository.
+
+## Pillow
+
+```sh
+pip install "scx-codec[pillow]"
+```
+
+```python
+import scx.pillow                                 # registers .scx and .scxq
+from PIL import Image
+
+Image.open("shot.png").save("shot.scx")           # level=0..9, threads=N
+Image.open("shot.scx")                            # L, LA, RGB or RGBA
+im.save("out.webp", format="SCXWEBP")             # fast lossless WebP
+first.save("run.scxq", save_all=True, append_images=rest, key_interval=60)
+```
+
+P and 1 images are stored as RGB(A) or L, same pixels. 16-bit, float and CMYK are refused.
+
+## Notes
+
+- `level` 0 (fastest) to 9 (smallest), default 5. `threads` does not change the output.
+- Decode refuses images over `max_pixels` (default 2^28).
+- `ValueError` for bad arguments. `scx.ScxError` for corrupt data. Everything is checksummed.
+- Native calls release the GIL.
+
+## Build
+
+Needs Rust. `pip install .` or `pip wheel . -w dist`. Prebuilt library:
+`SCX_LIB=/path/to/libscx.so pip wheel .`. Tests: `python -m pytest tests`.
+
+Source and benchmarks: https://github.com/melihbirim/scx. BSD-3-Clause.

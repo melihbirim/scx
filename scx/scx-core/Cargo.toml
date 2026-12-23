@@ -1,0 +1,8 @@
+[package]
+name = "scx-core"
+description = "SCX: fast lossless screenshot image codec (core)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

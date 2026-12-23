@@ -1,0 +1,521 @@
+//! C ABI for SCX. See include/scx.h. Panics never cross the boundary: they become SCX_ERR_INTERNAL.
+
+use std::cell::RefCell;
+use std::ffi::{c_char, CString};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+pub const SCX_OK: i32 = 0;
+pub const SCX_ERR_ARG: i32 = 1;
+pub const SCX_ERR_CORRUPT: i32 = 2;
+pub const SCX_ERR_INTERNAL: i32 = 3;
+pub const SCX_END: i32 = 4;
+
+/// Encoder options. Get defaults from scx_encode_options_default().
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ScxEncodeOptions {
+    /// Worker threads (output is identical for any value). 0 = 1.
+    pub threads: u32,
+    /// Effort level 0 (fastest) to 9 (smallest). Default 5.
+    pub level: u32,
+    /// 1 = photo tiles enabled (default), 0 = off.
+    pub photo: u32,
+}
+
+thread_local! {
+    static LAST_ERR: RefCell<CString> = RefCell::new(CString::default());
+}
+
+fn set_err(msg: &str) {
+    LAST_ERR.with(|e| *e.borrow_mut() = CString::new(msg.replace('\0', " ")).unwrap_or_default());
+}
+
+fn give(v: Vec<u8>, out: *mut *mut u8, out_len: *mut usize) {
+    let b = v.into_boxed_slice();
+    unsafe {
+        *out_len = b.len();
+        *out = Box::into_raw(b) as *mut u8;
+    }
+}
+
+fn core_options(opt: *const ScxEncodeOptions) -> scx_core::Options {
+    let o = if opt.is_null() { scx_encode_options_default() } else { unsafe { *opt } };
+    scx_core::Options { threads: o.threads.max(1) as usize, photo: o.photo != 0, ..scx_core::Options::level(o.level) }
+}
+
+/// Rows `stride` bytes apart, packed to channels*width bytes per row (borrowed when already packed).
+fn packed(src: &[u8], w: usize, h: usize, ch: usize, stride: usize) -> std::borrow::Cow<'_, [u8]> {
+    if stride == ch * w {
+        src.into()
+    } else {
+        let mut v = Vec::with_capacity(ch * w * h);
+        for y in 0..h {
+            v.extend_from_slice(&src[y * stride..y * stride + ch * w]);
+        }
+        v.into()
+    }
+}
+
+/// Runs `f`, turning a panic into SCX_ERR_INTERNAL and an Err into `code`.
+fn guard(code: i32, f: impl FnOnce() -> Result<i32, String>) -> i32 {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(rc)) => rc,
+        Ok(Err(e)) => {
+            set_err(&e);
+            code
+        }
+        Err(_) => {
+            set_err("internal error");
+            SCX_ERR_INTERNAL
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn scx_encode_options_default() -> ScxEncodeOptions {
+    let d = scx_core::Options::default();
+    ScxEncodeOptions { threads: 1, level: 5, photo: d.photo as u32 }
+}
+
+/// Last error message of this thread (valid until the next SCX call on this thread).
+#[no_mangle]
+pub extern "C" fn scx_last_error() -> *const c_char {
+    LAST_ERR.with(|e| e.borrow().as_ptr())
+}
+
+/// Encode 8-bit pixels with `channels` interleaved channels (1 gray, 2 gray+alpha, 3 RGB, 4 RGBA),
+/// rows `stride` bytes apart (stride >= channels*width). On success *out / *out_len hold the file;
+/// free it with scx_free.
+///
+/// # Safety
+/// `px` must point to at least stride*(height-1) + channels*width readable bytes; out pointers valid.
+#[no_mangle]
+pub unsafe extern "C" fn scx_encode(
+    px: *const u8,
+    width: u32,
+    height: u32,
+    channels: u32,
+    stride: usize,
+    opt: *const ScxEncodeOptions,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    if px.is_null() || out.is_null() || out_len.is_null() || width == 0 || height == 0 || width > 65535 || height > 65535 || !(1..=4).contains(&channels) {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    let (w, h, ch) = (width as usize, height as usize, channels as usize);
+    if stride < ch * w {
+        set_err("stride < channels*width");
+        return SCX_ERR_ARG;
+    }
+    let opts = core_options(opt);
+    let src = std::slice::from_raw_parts(px, stride * (h - 1) + ch * w);
+    let r = catch_unwind(AssertUnwindSafe(|| scx_core::encode_pixels(&packed(src, w, h, ch, stride), w, h, ch, &opts).0));
+    match r {
+        Ok(v) => {
+            give(v, out, out_len);
+            SCX_OK
+        }
+        Err(_) => {
+            set_err("internal error");
+            SCX_ERR_INTERNAL
+        }
+    }
+}
+
+/// Encode 8-bit pixels as a standard lossless WebP file (any WebP decoder reads it). level 0
+/// (fastest) to 4 (smallest); threads 0 = 1. Width and height at most 16384 (a WebP limit).
+/// On success *out / *out_len hold the file; free it with scx_free.
+///
+/// # Safety
+/// As scx_encode.
+#[no_mangle]
+pub unsafe extern "C" fn scx_webp_encode(
+    px: *const u8,
+    width: u32,
+    height: u32,
+    channels: u32,
+    stride: usize,
+    level: u32,
+    threads: u32,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    if px.is_null() || out.is_null() || out_len.is_null() || width == 0 || height == 0 || width > 16384 || height > 16384 || !(1..=4).contains(&channels) || level > 4 {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    let (w, h, ch) = (width as usize, height as usize, channels as usize);
+    if stride < ch * w {
+        set_err("stride < channels*width");
+        return SCX_ERR_ARG;
+    }
+    let src = std::slice::from_raw_parts(px, stride * (h - 1) + ch * w);
+    let opts = scx_webp::Options { threads: threads.max(1) as usize, ..scx_webp::Options::level(level) };
+    let r = catch_unwind(AssertUnwindSafe(|| scx_webp::encode(&packed(src, w, h, ch, stride), w, h, ch, &opts)));
+    match r {
+        Ok(Ok(v)) => {
+            give(v, out, out_len);
+            SCX_OK
+        }
+        Ok(Err(e)) => {
+            set_err(&e);
+            SCX_ERR_ARG
+        }
+        Err(_) => {
+            set_err("internal error");
+            SCX_ERR_INTERNAL
+        }
+    }
+}
+
+/// Read width, height and channels from the header without decoding.
+#[no_mangle]
+pub unsafe extern "C" fn scx_info(data: *const u8, len: usize, width: *mut u32, height: *mut u32, channels: *mut u32) -> i32 {
+    if data.is_null() || width.is_null() || height.is_null() || channels.is_null() {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    match scx_core::info(std::slice::from_raw_parts(data, len)) {
+        Ok((w, h, c)) => {
+            *width = w as u32;
+            *height = h as u32;
+            *channels = c as u32;
+            SCX_OK
+        }
+        Err(e) => {
+            set_err(&e);
+            SCX_ERR_CORRUPT
+        }
+    }
+}
+
+/// Decode an SCX file to packed pixels (channels*width bytes per row, channels as stored).
+/// Free *px with scx_free.
+///
+/// # Safety
+/// `data` must point to `len` readable bytes; output pointers must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn scx_decode(
+    data: *const u8,
+    len: usize,
+    threads: u32,
+    px: *mut *mut u8,
+    px_len: *mut usize,
+    width: *mut u32,
+    height: *mut u32,
+    channels: *mut u32,
+) -> i32 {
+    if data.is_null() || px.is_null() || px_len.is_null() || width.is_null() || height.is_null() || channels.is_null() {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    let src = std::slice::from_raw_parts(data, len);
+    match catch_unwind(AssertUnwindSafe(|| scx_core::decode_threads(src, threads.max(1) as usize))) {
+        Ok(Ok(img)) => {
+            *width = img.width as u32;
+            *height = img.height as u32;
+            *channels = img.channels as u32;
+            give(img.data, px, px_len);
+            SCX_OK
+        }
+        Ok(Err(e)) => {
+            set_err(&e);
+            SCX_ERR_CORRUPT
+        }
+        Err(_) => {
+            set_err("internal error");
+            SCX_ERR_INTERNAL
+        }
+    }
+}
+
+/// Free a buffer returned by scx_encode or scx_decode. NULL is ignored.
+///
+/// # Safety
+/// `p`/`len` must come from one of those calls, and be freed once.
+#[no_mangle]
+pub unsafe extern "C" fn scx_free(p: *mut u8, len: usize) {
+    if !p.is_null() {
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, len)));
+    }
+}
+
+// ---------------------------------------------------------------- sequences (SCXQ)
+
+/// Streaming sequence encoder (opaque to C).
+pub struct ScxSeqEncoder {
+    enc: scx_core::seq::SeqEncoder,
+    w: usize,
+    h: usize,
+    ch: usize,
+}
+
+/// Create a sequence encoder for frames of one size; a key frame every `key_interval` frames
+/// (0 = 60). Free with scx_seq_encoder_finish or scx_seq_encoder_free.
+///
+/// # Safety
+/// `enc` must be a valid pointer; `opt` may be NULL.
+#[no_mangle]
+pub unsafe extern "C" fn scx_seq_encoder_new(width: u32, height: u32, channels: u32, key_interval: u32, opt: *const ScxEncodeOptions, enc: *mut *mut ScxSeqEncoder) -> i32 {
+    if enc.is_null() {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    *enc = std::ptr::null_mut();
+    let opts = core_options(opt);
+    let key = if key_interval == 0 { 60 } else { key_interval as usize };
+    guard(SCX_ERR_ARG, || {
+        let (w, h, ch) = (width as usize, height as usize, channels as usize);
+        let e = scx_core::seq::SeqEncoder::new(w, h, ch, key, &opts)?;
+        *enc = Box::into_raw(Box::new(ScxSeqEncoder { enc: e, w, h, ch }));
+        Ok(SCX_OK)
+    })
+}
+
+/// As scx_seq_encoder_new, but in group mode: `group` frames (0 = 60) are held and coded together.
+///
+/// # Safety
+/// `opt` null or valid; `enc` a valid pointer.
+#[no_mangle]
+pub unsafe extern "C" fn scx_seq_encoder_new_grouped(width: u32, height: u32, channels: u32, group: u32, opt: *const ScxEncodeOptions, enc: *mut *mut ScxSeqEncoder) -> i32 {
+    if enc.is_null() {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    *enc = std::ptr::null_mut();
+    let opts = core_options(opt);
+    let group = if group == 0 { 60 } else { group as usize };
+    guard(SCX_ERR_ARG, || {
+        let (w, h, ch) = (width as usize, height as usize, channels as usize);
+        let e = scx_core::seq::SeqEncoder::grouped(w, h, ch, group, &opts)?;
+        *enc = Box::into_raw(Box::new(ScxSeqEncoder { enc: e, w, h, ch }));
+        Ok(SCX_OK)
+    })
+}
+
+/// Add the next frame (rows `stride` bytes apart, stride >= channels*width). It is coded now;
+/// the encoder keeps a copy of it as the next frame's reference.
+///
+/// # Safety
+/// `px` must point to at least stride*(height-1) + channels*width readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn scx_seq_encoder_add(enc: *mut ScxSeqEncoder, px: *const u8, stride: usize) -> i32 {
+    if enc.is_null() || px.is_null() {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    let e = &mut *enc;
+    let (w, h, ch) = (e.w, e.h, e.ch);
+    if stride < ch * w {
+        set_err("stride < channels*width");
+        return SCX_ERR_ARG;
+    }
+    let src = std::slice::from_raw_parts(px, stride * (h - 1) + ch * w);
+    guard(SCX_ERR_ARG, || {
+        e.enc.add(&packed(src, w, h, ch, stride))?;
+        Ok(SCX_OK)
+    })
+}
+
+/// Write the sequence file to *out / *out_len (free with scx_free) and free the encoder,
+/// whatever the result.
+///
+/// # Safety
+/// `enc` must come from scx_seq_encoder_new and not be used afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn scx_seq_encoder_finish(enc: *mut ScxSeqEncoder, out: *mut *mut u8, out_len: *mut usize) -> i32 {
+    if enc.is_null() {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    let e = Box::from_raw(enc);
+    if out.is_null() || out_len.is_null() {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    guard(SCX_ERR_INTERNAL, || {
+        give(e.enc.finish(), out, out_len);
+        Ok(SCX_OK)
+    })
+}
+
+/// Free an encoder without writing the file. NULL is ignored.
+///
+/// # Safety
+/// `enc` must come from scx_seq_encoder_new and not be used afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn scx_seq_encoder_free(enc: *mut ScxSeqEncoder) {
+    if !enc.is_null() {
+        drop(Box::from_raw(enc));
+    }
+}
+
+/// Sequence decoder (opaque to C). Borrows the caller's buffer.
+pub struct ScxSeqDecoder {
+    dec: scx_core::seq::SeqDecoder<'static>,
+}
+
+/// Open a sequence held in memory; `data` must stay valid and unchanged until
+/// scx_seq_decoder_free. Reports the frame count and the size every frame has (check it before
+/// decoding untrusted input). Free with scx_seq_decoder_free.
+///
+/// # Safety
+/// `data` must point to `len` readable bytes that outlive the decoder; output pointers valid.
+#[no_mangle]
+pub unsafe extern "C" fn scx_seq_decoder_new(
+    data: *const u8,
+    len: usize,
+    threads: u32,
+    dec: *mut *mut ScxSeqDecoder,
+    frames: *mut u32,
+    width: *mut u32,
+    height: *mut u32,
+    channels: *mut u32,
+) -> i32 {
+    if data.is_null() || dec.is_null() || frames.is_null() || width.is_null() || height.is_null() || channels.is_null() {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    *dec = std::ptr::null_mut();
+    let src: &'static [u8] = std::slice::from_raw_parts(data, len);
+    guard(SCX_ERR_CORRUPT, || {
+        let d = scx_core::seq::SeqDecoder::new(src, threads.max(1) as usize)?;
+        *frames = d.len() as u32;
+        (*width, *height, *channels) = (d.dims.0 as u32, d.dims.1 as u32, d.dims.2 as u32);
+        *dec = Box::into_raw(Box::new(ScxSeqDecoder { dec: d }));
+        Ok(SCX_OK)
+    })
+}
+
+unsafe fn lend(img: &scx_core::Image, px: *mut *const u8, px_len: *mut usize) {
+    *px = img.data.as_ptr();
+    *px_len = img.data.len();
+}
+
+/// Decode the next frame (the first, after open; frame k + 1 after scx_seq_decoder_frame(k)).
+/// *px (channels*width bytes per row) is owned by the decoder and valid until its next call.
+/// Returns SCX_END after the last frame.
+///
+/// # Safety
+/// `dec` from scx_seq_decoder_new; output pointers valid.
+#[no_mangle]
+pub unsafe extern "C" fn scx_seq_decoder_next(dec: *mut ScxSeqDecoder, px: *mut *const u8, px_len: *mut usize) -> i32 {
+    if dec.is_null() || px.is_null() || px_len.is_null() {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    let d = &mut *dec;
+    guard(SCX_ERR_CORRUPT, || match d.dec.next()? {
+        Some(img) => {
+            lend(img, px, px_len);
+            Ok(SCX_OK)
+        }
+        None => Ok(SCX_END),
+    })
+}
+
+/// Decode frame `k` (from the nearest earlier key frame, or onward from the current frame).
+/// *px as for scx_seq_decoder_next.
+///
+/// # Safety
+/// `dec` from scx_seq_decoder_new; output pointers valid.
+#[no_mangle]
+pub unsafe extern "C" fn scx_seq_decoder_frame(dec: *mut ScxSeqDecoder, k: u32, px: *mut *const u8, px_len: *mut usize) -> i32 {
+    if dec.is_null() || px.is_null() || px_len.is_null() {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    let d = &mut *dec;
+    if k as usize >= d.dec.len() {
+        set_err("frame index out of range");
+        return SCX_ERR_ARG;
+    }
+    guard(SCX_ERR_CORRUPT, || {
+        lend(d.dec.frame(k as usize)?, px, px_len);
+        Ok(SCX_OK)
+    })
+}
+
+/// Free a decoder. NULL is ignored.
+///
+/// # Safety
+/// `dec` must come from scx_seq_decoder_new and not be used afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn scx_seq_decoder_free(dec: *mut ScxSeqDecoder) {
+    if !dec.is_null() {
+        drop(Box::from_raw(dec));
+    }
+}
+
+// ---------------------------------------------------------------- live streams
+
+/// Live stream encoder (opaque to C): frame in, coded frame out, nothing kept but the previous
+/// frame.
+pub struct ScxStreamEncoder {
+    enc: scx_core::seq::StreamEncoder,
+    w: usize,
+    h: usize,
+    ch: usize,
+}
+
+/// Create a stream encoder; a key frame every `key_interval` frames (0 = 60) or on request.
+///
+/// # Safety
+/// `enc` must be a valid pointer; `opt` may be NULL.
+#[no_mangle]
+pub unsafe extern "C" fn scx_stream_encoder_new(width: u32, height: u32, channels: u32, key_interval: u32, opt: *const ScxEncodeOptions, enc: *mut *mut ScxStreamEncoder) -> i32 {
+    if enc.is_null() {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    *enc = std::ptr::null_mut();
+    let opts = core_options(opt);
+    let key = if key_interval == 0 { 60 } else { key_interval as usize };
+    guard(SCX_ERR_ARG, || {
+        let (w, h, ch) = (width as usize, height as usize, channels as usize);
+        let e = scx_core::seq::StreamEncoder::new(w, h, ch, key, &opts)?;
+        *enc = Box::into_raw(Box::new(ScxStreamEncoder { enc: e, w, h, ch }));
+        Ok(SCX_OK)
+    })
+}
+
+/// Code the next frame (rows `stride` bytes apart); a key frame when `force_key` != 0. *frame
+/// holds the coded frame, owned by the encoder and valid until its next call; *is_key is set to
+/// 1 for a key frame.
+///
+/// # Safety
+/// `px` must point to at least stride*(height-1) + channels*width readable bytes; out pointers valid.
+#[no_mangle]
+pub unsafe extern "C" fn scx_stream_encoder_encode(enc: *mut ScxStreamEncoder, px: *const u8, stride: usize, force_key: i32, frame: *mut *const u8, frame_len: *mut usize, is_key: *mut i32) -> i32 {
+    if enc.is_null() || px.is_null() || frame.is_null() || frame_len.is_null() || is_key.is_null() {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    let e = &mut *enc;
+    let (w, h, ch) = (e.w, e.h, e.ch);
+    if stride < ch * w {
+        set_err("stride < channels*width");
+        return SCX_ERR_ARG;
+    }
+    let src = std::slice::from_raw_parts(px, stride * (h - 1) + ch * w);
+    guard(SCX_ERR_ARG, || {
+        let out = e.enc.encode(&packed(src, w, h, ch, stride), force_key != 0)?;
+        *frame = out.as_ptr();
+        *frame_len = out.len();
+        *is_key = !scx_core::needs_reference(out) as i32;
+        Ok(SCX_OK)
+    })
+}
+
+/// NULL is ignored.
+///
+/// # Safety
+/// `enc` must come from scx_stream_encoder_new and not be used afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn scx_stream_encoder_free(enc: *mut ScxStreamEncoder) {
+    if !enc.is_null() {
+        drop(Box::from_raw(enc));
+    }
+}

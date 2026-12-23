@@ -1,0 +1,27 @@
+(scx-seq in this file is KB of 1024 bytes, the others 1000: multiply it by 1.024. Script fixed since.)
+seq        n  scx-seq   av1-c0   av1-c4  webp-ll  fpnge-4  fpnge-5  (KB/frame)
+  ! av1-c4 g360_00: frames [8] not exact (1487 bytes differ)
+g360_00   29      4.9      8.4     16.1     26.4    151.7    149.5
+  ! av1-c4 g360_01: frames [8] not exact (24 bytes differ)
+g360_01   29      5.7     19.1     28.9     26.5    146.9    141.9
+g360_02   27      2.3      5.0     10.0     18.5     85.1     81.9
+g360_03   26      3.6     18.2     26.5     29.9    163.1    162.0
+  ! av1-c4 g360_04: frames [8] not exact (80 bytes differ)
+g360_04   26      5.6     10.3     19.5     26.1    119.3    116.1
+g360_05   23      3.4      8.5     15.8     16.0    122.6    125.4
+g360_06   23      9.4     30.2     48.1     23.2    146.8    139.1
+g360_07   22      2.4      6.9     15.3     23.2    171.7    164.3
+g360_08   22      3.9     13.0     25.5     17.8     94.8     92.0
+  ! av1-c4 g360_09: frames [8] not exact (1 bytes differ)
+g360_09   17      2.2      7.4     12.2      9.4     49.4     46.6
+g360_10   17      4.5      9.2     17.4     20.6    142.9    141.9
+  ! av1-c4 g360_11: frames [8] not exact (7 bytes differ)
+g360_11   17      4.3     14.0     24.8     24.9    171.1    166.1
+
+ALL 278 frames; every frame checked (AV1 mismatches listed above)
+scx-seq      4.4 KB/frame     1.0x scx      124.8 Mpx/s (wall, incl. process start)
+av1-c0      12.7 KB/frame     2.9x scx        0.3 Mpx/s (wall, incl. process start)
+av1-c4      21.8 KB/frame     4.9x scx        1.8 Mpx/s (wall, incl. process start)
+webp-ll     22.4 KB/frame     5.1x scx       15.7 Mpx/s (wall, incl. process start)
+fpnge-4    131.4 KB/frame    29.7x scx       33.6 Mpx/s (wall, incl. process start)
+fpnge-5    128.2 KB/frame    29.0x scx       43.5 Mpx/s (wall, incl. process start)

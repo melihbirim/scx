@@ -1,0 +1,13 @@
+[package]
+name = "scx-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SCX decoder and SCX/WebP encoders for the browser (WebAssembly, plain exports, no bindgen)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+scx-core = { path = "../scx-core" }
+scx-webp = { path = "../scx-webp" }

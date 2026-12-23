@@ -1,0 +1,24 @@
+# build output
+target/
+scx/python/dist/
+scx/python/build/
+*.egg-info/
+scx/python/scx/libscx.*
+__pycache__/
+# fuzz working data (seeds and regress/ are kept)
+scx/fuzz/corpus/
+scx/fuzz/artifacts/
+scx/fuzz/coverage/
+*.log
+# screenshot sets: regenerable with corpus2/tools, or third-party datasets (see corpus2/README.md)
+corpus2/shots/
+corpus2/seq/
+corpus2/seq_real/
+corpus2/seq_real_shop/
+corpus2/seq_desk/
+html/
+shots/
+# built from scx-wasm (cargo build --release --target wasm32-unknown-unknown -p scx-wasm)
+scx/examples/stream/static/*.wasm
+scx/js/*.wasm
+scx/js/*.tgz

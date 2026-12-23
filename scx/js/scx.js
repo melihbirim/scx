@@ -1,0 +1,291 @@
+// SCX decoder and lossless WebP/SCX encoders for browsers and Node (ES module) over
+// scx_wasm.wasm (crate scx-wasm). npm package "scx-codec". BSD-3-Clause.
+//
+// load() with no argument uses the scx_wasm.wasm next to this file (Node reads it from disk;
+// browsers and bundlers fetch it); or pass a URL, the bytes or a compiled WebAssembly.Module.
+//
+//   const dec = await ScxDecoder.load();
+//   const r = dec.decode(frameBytes);   // Uint8Array holding one coded frame
+//   if (r.status === "ok") ctx.putImageData(new ImageData(r.rgba, r.width, r.height), 0, 0);
+//
+// Encoders (same .wasm):
+//
+//   const enc = await ScxEncoder.load();
+//   const img = ctx.getImageData(0, 0, w, h);
+//   const webp = enc.webp(img.data, w, h, 4, 1);   // Uint8Array: a standard lossless .webp file
+//   const scx = enc.scx(img.data, w, h, 4, 1);      // Uint8Array: an SCX image
+//
+// Frames decode in order; each may be coded against the previous one. After a lost or broken
+// frame, decode returns "need-key" until the next key frame. r.rgba is a view into the decoder's
+// memory, valid until the next call: copy it to keep it.
+
+const OK = 0, ERR = 1, NEED_KEY = 2;
+
+async function instantiate(source) {
+  source ??= new URL("./scx_wasm.wasm", import.meta.url);
+  if (source instanceof URL && source.protocol === "file:") {
+    const { readFile } = await import("node:fs/promises");
+    source = await readFile(source);
+  }
+  let mod;
+  if (source instanceof WebAssembly.Module) mod = source;
+  else if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) mod = await WebAssembly.compile(source);
+  else if (typeof WebAssembly.compileStreaming === "function" && typeof fetch === "function") mod = await WebAssembly.compileStreaming(fetch(source));
+  else mod = await WebAssembly.compile(await (await fetch(source)).arrayBuffer());
+  return (await WebAssembly.instantiate(mod, {})).exports;
+}
+
+export class ScxDecoder {
+  static async load(source = undefined, maxPixels = 0) {
+    return new ScxDecoder(await instantiate(source), maxPixels);
+  }
+
+  constructor(exports, maxPixels = 0) {
+    this.x = exports;
+    this.d = exports.scx_dec_new(maxPixels >>> 0);
+    this.buf = 0;
+    this.cap = 0;
+  }
+
+  /** Decode one frame. Returns {status: "ok", width, height, channels, rgba} or
+   *  {status: "need-key"}; throws on a corrupt frame (the next key frame recovers). */
+  decode(bytes) {
+    this.put(bytes);
+    return this.result(this.x.scx_dec_frame(this.d, this.buf, bytes.length));
+  }
+
+  // copy bytes to the decoder's memory, at this.buf
+  put(bytes) {
+    const x = this.x;
+    if (bytes.length > this.cap) {
+      if (this.buf) x.scx_dealloc(this.buf, this.cap);
+      this.cap = Math.max(bytes.length, 2 * this.cap, 1 << 16);
+      this.buf = x.scx_alloc(this.cap);
+    }
+    new Uint8Array(x.memory.buffer, this.buf, bytes.length).set(bytes);
+  }
+
+  result(rc) {
+    const x = this.x;
+    if (rc === NEED_KEY) return { status: "need-key" };
+    if (rc === ERR) {
+      const msg = new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.scx_dec_error(this.d), x.scx_dec_error_len(this.d)));
+      throw new Error("SCX: " + msg);
+    }
+    const width = x.scx_dec_width(this.d), height = x.scx_dec_height(this.d);
+    // views are made after the call: decoding may grow (and so move) the memory
+    const rgba = new Uint8ClampedArray(x.memory.buffer, x.scx_dec_rgba(this.d), width * height * 4);
+    return { status: "ok", width, height, channels: x.scx_dec_channels(this.d), rgba };
+  }
+
+  /** Forget the previous frame (e.g. after a reconnect). */
+  reset() { this.x.scx_dec_reset(this.d); }
+
+  free() {
+    if (this.buf) this.x.scx_dealloc(this.buf, this.cap);
+    this.x.scx_dec_free(this.d);
+    this.buf = this.cap = this.d = 0;
+  }
+}
+
+// A sequence file's header and coded parts: frames (SCXQ) or groups of frames (SCXG).
+function sequenceIndex(bytes) {
+  const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  const magic = String.fromCharCode(...b.subarray(0, 4)), grouped = magic === "SCXG";
+  if (!(grouped && b.length >= 16) && !(magic === "SCXQ" && b.length >= 12)) throw new Error("not an SCX sequence");
+  const length = v.getUint32(4, true), every = v.getUint32(8, true), height = grouped ? v.getUint32(12, true) : 0;
+  if (grouped && (!every || !height)) throw new Error("bad sequence header");
+  const n = grouped ? Math.ceil(length / every) : length, start = grouped ? 16 : 12;
+  let pos = start + 4 * n;
+  if (pos > b.length) throw new Error("truncated sequence index");
+  const parts = [];
+  for (let k = 0; k < n; k++) {
+    const len = v.getUint32(start + 4 * k, true);
+    if (pos + len > b.length) throw new Error("truncated sequence");
+    parts.push(b.subarray(pos, pos + len));
+    pos += len;
+  }
+  return { grouped, length, every, height, parts };
+}
+
+/** Split an SCXQ sequence file into its coded frames (decode them in order). Files written in
+ *  group mode have no single coded frames: use ScxSequence, which reads both. */
+export function scxqFrames(bytes) {
+  const s = sequenceIndex(bytes);
+  if (s.grouped) throw new Error("a grouped sequence has no single coded frames: use ScxSequence");
+  return s.parts;
+}
+
+/** A sequence file (either kind) read with a ScxDecoder, which it keeps for itself:
+ *    const seq = new ScxSequence(await ScxDecoder.load(), fileBytes);
+ *    for (let k = 0; k < seq.length; k++) show(seq.frame(k)); */
+export class ScxSequence {
+  constructor(decoder, bytes) {
+    this.dec = decoder;
+    this.s = sequenceIndex(bytes);
+    this.length = this.s.length;
+    this.at = -1; // last frame decoded, or the group held (grouped)
+    decoder.reset();
+  }
+
+  /** Frame k, in any order; in order is cheapest. Same result as ScxDecoder.decode. */
+  frame(k) {
+    const { dec, s } = this, x = dec.x;
+    if (!(Number.isInteger(k) && k >= 0 && k < this.length)) throw new Error("frame index out of range");
+    if (s.grouped) {
+      const g = Math.floor(k / s.every), part = s.parts[g];
+      if (this.at !== g) {
+        this.at = -1;
+        dec.put(part);
+        dec.result(x.scx_dec_block(dec.d, dec.buf, part.length, s.height));
+        this.at = g;
+      }
+      return dec.result(x.scx_dec_block_frame(dec.d, k % s.every));
+    }
+    const key = k - k % Math.max(1, s.every);
+    let from = this.at + 1, r;
+    if (this.at < key || this.at >= k) { dec.reset(); from = key; }
+    this.at = -1;
+    for (let i = from; i <= k; i++) r = dec.decode(s.parts[i]);
+    this.at = k;
+    return r;
+  }
+}
+
+/** Lossless encoders on one thread: WebP (any browser shows it) and SCX. */
+export class ScxEncoder {
+  static async load(source = undefined) { return new ScxEncoder(await instantiate(source)); }
+
+  constructor(exports) { this.x = exports; }
+
+  /** Lossless WebP of packed pixels (Uint8Array or Uint8ClampedArray, `channels` 1-4 per
+   *  pixel; ImageData.data has 4). level 0 fastest .. 4 smallest. Returns a new Uint8Array. */
+  webp(pixels, width, height, channels = 4, level = 1) {
+    return this.run("scx_webp_encode", pixels, width, height, channels, level);
+  }
+
+  /** SCX image of packed pixels; level as `scx encode -l`. Returns a new Uint8Array. */
+  scx(pixels, width, height, channels = 4, level = 1) {
+    return this.run("scx_encode", pixels, width, height, channels, level);
+  }
+
+  run(fn, pixels, width, height, channels, level) {
+    const x = this.x, n = pixels.length;
+    const p = x.scx_alloc(n);
+    try {
+      new Uint8Array(x.memory.buffer, p, n).set(pixels);
+      const rc = x[fn](p, n, width >>> 0, height >>> 0, channels >>> 0, level >>> 0);
+      // views are made after the call: encoding may grow (and so move) the memory
+      if (rc !== OK) {
+        const msg = new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.scx_enc_error(), x.scx_enc_error_len()));
+        throw new Error("SCX encoder: " + msg);
+      }
+      return new Uint8Array(x.memory.buffer, x.scx_enc_out(), x.scx_enc_out_len()).slice();
+    } finally {
+      x.scx_dealloc(p, n);
+    }
+  }
+}
+
+// ---- Browser helpers: show SCX in an <img>, shrink images before upload ----
+
+let shared; // one decoder and encoder for the helpers below, loaded on first use
+const tools = () => (shared ??= Promise.all([ScxDecoder.load(), ScxEncoder.load()]));
+
+function canvas(w, h) {
+  if (typeof OffscreenCanvas !== "undefined") return new OffscreenCanvas(w, h);
+  const c = document.createElement("canvas");
+  c.width = w; c.height = h;
+  return c;
+}
+
+function toBlob(c, type, quality) {
+  if (c.convertToBlob) return c.convertToBlob({ type, quality });
+  return new Promise((ok) => c.toBlob(ok, type, quality));
+}
+
+async function bytesOf(src) {
+  if (src instanceof Uint8Array) return src;
+  if (src instanceof ArrayBuffer || ArrayBuffer.isView(src)) return new Uint8Array(src.buffer ?? src, src.byteOffset ?? 0, src.byteLength);
+  if (typeof Blob !== "undefined" && src instanceof Blob) return new Uint8Array(await src.arrayBuffer());
+  const res = await fetch(src);
+  if (!res.ok) throw new Error(`SCX: ${res.status} fetching ${src}`);
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+/** Decode an SCX image (URL, Blob or bytes) to a PNG Blob any <img> can show. Browser only. */
+export async function scxToBlob(src) {
+  const [dec] = await tools();
+  dec.reset();
+  const r = dec.decode(await bytesOf(src));
+  if (r.status !== "ok") throw new Error("SCX: not a key frame");
+  const c = canvas(r.width, r.height);
+  c.getContext("2d").putImageData(new ImageData(r.rgba, r.width, r.height), 0, 0);
+  return toBlob(c, "image/png");
+}
+
+/** scxToBlob as an object URL for img.src. Call URL.revokeObjectURL(url) when done. */
+export async function scxToURL(src) {
+  return URL.createObjectURL(await scxToBlob(src));
+}
+
+/** Register <scx-img src="shot.scx" alt="..."> (default tag "scx-img"). Renders a real <img>
+ *  inside, so alt, CSS and right-click save work. Call once in the page. Browser only. */
+export function defineScxImg(tag = "scx-img") {
+  if (customElements.get(tag)) return;
+  customElements.define(tag, class extends HTMLElement {
+    static observedAttributes = ["src", "alt"];
+    connectedCallback() {
+      if (!this.img) this.appendChild((this.img = document.createElement("img")));
+      this.img.alt = this.getAttribute("alt") ?? "";
+      this.load();
+    }
+    disconnectedCallback() { this.drop(); }
+    attributeChangedCallback(name) {
+      if (!this.img) return;
+      if (name === "alt") this.img.alt = this.getAttribute("alt") ?? "";
+      else this.load();
+    }
+    async load() {
+      const src = this.getAttribute("src"), n = (this.n = (this.n ?? 0) + 1);
+      if (!src) return;
+      try {
+        const url = await scxToURL(new URL(src, document.baseURI));
+        if (n !== this.n) return URL.revokeObjectURL(url); // src changed while decoding
+        this.drop();
+        this.img.src = this.url = url;
+        this.dispatchEvent(new Event("load"));
+      } catch (e) {
+        this.dispatchEvent(new CustomEvent("error", { detail: e }));
+      }
+    }
+    drop() { if (this.url) URL.revokeObjectURL(this.url), (this.url = null); }
+  });
+}
+
+/** Make an image file smaller for the web. Browser only. Never returns a bigger file.
+ *  PNG: lossless WebP (same pixels). JPEG: the browser's lossy WebP at `quality`, kept only if
+ *  smaller (Safari can't encode WebP: the JPEG stays). SVG and anything else: returned as is.
+ *  Returns { blob, type, before, after }. */
+export async function optimize(file, { quality = 0.85, level = 1 } = {}) {
+  const keep = { blob: file, type: file.type, before: file.size, after: file.size };
+  if (file.type !== "image/png" && file.type !== "image/jpeg") return keep;
+  // ponytail: pixels come through a 2D canvas, which stores premultiplied alpha, so colors of
+  // semi-transparent PNG pixels may round by one step; opaque images stay exact. A PNG decoder
+  // in the wasm would make alpha exact too.
+  const bmp = await createImageBitmap(file, { premultiplyAlpha: "none", colorSpaceConversion: "none" });
+  const c = canvas(bmp.width, bmp.height), ctx = c.getContext("2d");
+  ctx.drawImage(bmp, 0, 0);
+  bmp.close();
+  let blob;
+  if (file.type === "image/png") {
+    const [, enc] = await tools();
+    const { data } = ctx.getImageData(0, 0, c.width, c.height);
+    blob = new Blob([enc.webp(data, c.width, c.height, 4, level)], { type: "image/webp" });
+  } else {
+    blob = await toBlob(c, "image/webp", quality);
+    if (blob.type !== "image/webp") return keep;
+  }
+  return blob.size < file.size ? { blob, type: "image/webp", before: file.size, after: blob.size } : keep;
+}

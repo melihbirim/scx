@@ -1,0 +1,101 @@
+app_chat_0.png  1920x1080  G=   547 photo=  9/135  bpp=0.731 enc= 302.6 Mpx/s dec= 560.5 Mpx/s
+app_chat_1.png  2560x1440  G=   757 photo= 12/240  bpp=0.621 enc= 328.0 Mpx/s dec= 530.3 Mpx/s
+app_kanban_0.png  1920x1080  G=  4287 photo=  0/135  bpp=0.371 enc= 460.2 Mpx/s dec= 888.2 Mpx/s
+app_kanban_1.png  3840x2160  G=  8489 photo= 10/510  bpp=0.235 enc= 468.3 Mpx/s dec= 726.7 Mpx/s
+app_mail_0.png  1920x1080  G=   376 photo=  0/135  bpp=0.487 enc= 206.4 Mpx/s dec= 657.9 Mpx/s
+app_mail_1.png  2880x1800  G=   376 photo=  5/345  bpp=0.359 enc= 287.0 Mpx/s dec= 625.8 Mpx/s
+app_settings_0.png  2400x1350  G=   330 photo=  0/209  bpp=0.172 enc= 472.3 Mpx/s dec=1113.9 Mpx/s
+app_settings_1.png  1920x1080  G=   658 photo=  0/135  bpp=0.229 enc= 443.3 Mpx/s dec=1100.7 Mpx/s
+desk_0.png      1920x1080  G=  3520 photo= 43/135  bpp=2.441 enc= 122.2 Mpx/s dec= 135.0 Mpx/s
+desk_1.png      2560x1440  G=  1684 photo=123/240  bpp=5.894 enc=  78.4 Mpx/s dec=  88.9 Mpx/s
+desk_2.png      2880x1800  G=  3124 photo=114/345  bpp=1.888 enc= 116.2 Mpx/s dec= 151.1 Mpx/s
+desk_3.png      1920x1200  G=  1902 photo=100/150  bpp=8.210 enc=  72.5 Mpx/s dec=  69.6 Mpx/s
+desk_4.png      1920x1080  G=  1779 photo=  4/135  bpp=0.312 enc= 405.7 Mpx/s dec= 798.4 Mpx/s
+desk_5.png      2560x1440  G=   906 photo=149/240  bpp=7.414 enc=  70.6 Mpx/s dec=  66.4 Mpx/s
+desk_6.png      2880x1800  G=  3430 photo=182/345  bpp=3.905 enc=  95.6 Mpx/s dec=  80.3 Mpx/s
+desk_7.png      1920x1200  G=  4088 photo=111/150  bpp=9.152 enc=  63.7 Mpx/s dec=  57.8 Mpx/s
+office_calc_0.png  1920x1080  G=  2944 photo=  0/135  bpp=0.826 enc= 144.8 Mpx/s dec= 454.1 Mpx/s
+office_calc_1.png  2560x1440  G=  3075 photo=  0/240  bpp=0.628 enc= 222.9 Mpx/s dec= 645.7 Mpx/s
+office_calc_2.png  1366x768   G=  2657 photo=  0/66   bpp=1.140 enc= 103.3 Mpx/s dec= 454.6 Mpx/s
+office_writer_0.png  1920x1080  G=  2566 photo=  0/135  bpp=0.286 enc= 531.8 Mpx/s dec=1267.6 Mpx/s
+office_writer_1.png  2560x1440  G=  2570 photo=  0/240  bpp=0.212 enc= 646.5 Mpx/s dec=1468.9 Mpx/s
+readme_0.png    1920x1080  G=  1207 photo=  0/135  bpp=0.298 enc= 457.9 Mpx/s dec= 937.8 Mpx/s
+readme_1.png    2880x1800  G=   721 photo=  0/345  bpp=0.195 enc= 408.9 Mpx/s dec= 819.8 Mpx/s
+readme_2.png    1920x1080  G=   953 photo=  0/135  bpp=0.187 enc= 711.7 Mpx/s dec=1557.9 Mpx/s
+readme_3.png    2560x1440  G=   894 photo=  0/240  bpp=0.194 enc= 459.6 Mpx/s dec=1439.2 Mpx/s
+readme_4.png    1920x6000  G=  1947 photo=  1/705  bpp=0.274 enc= 388.5 Mpx/s dec= 656.7 Mpx/s
+readme_5.png    2880x1800  G=   730 photo=  6/345  bpp=0.202 enc= 517.7 Mpx/s dec=1196.5 Mpx/s
+readme_6.png    1920x1080  G=   880 photo=  0/135  bpp=0.277 enc= 430.2 Mpx/s dec=1155.0 Mpx/s
+readme_8.png    1920x1080  G=   820 photo=  0/135  bpp=0.179 enc= 590.9 Mpx/s dec=1533.4 Mpx/s
+readme_9.png    2880x9720  G=  1217 photo=  0/1748 bpp=0.263 enc= 483.2 Mpx/s dec= 580.1 Mpx/s
+rustdoc_0.png   1920x1080  G=  1814 photo=  0/135  bpp=0.438 enc= 341.1 Mpx/s dec= 939.3 Mpx/s
+rustdoc_1.png   2560x1440  G=  1301 photo=  0/240  bpp=0.131 enc= 926.7 Mpx/s dec=1883.6 Mpx/s
+rustdoc_2.png   2880x1800  G=  3529 photo=  1/345  bpp=0.284 enc= 528.3 Mpx/s dec=1091.8 Mpx/s
+rustdoc_3.png   2520x1575  G=  2397 photo=  0/260  bpp=0.253 enc= 584.9 Mpx/s dec=1287.2 Mpx/s
+rustdoc_4.png   1920x1080  G=  1001 photo=  0/135  bpp=0.195 enc= 766.1 Mpx/s dec=1532.3 Mpx/s
+rustdoc_5.png   2560x1440  G=  2081 photo=  0/240  bpp=0.180 enc= 814.0 Mpx/s dec=1617.4 Mpx/s
+rustdoc_6.png   2880x1800  G=   746 photo= 11/345  bpp=0.281 enc= 485.9 Mpx/s dec= 943.1 Mpx/s
+rustdoc_7.png   2520x1575  G=   683 photo=  0/260  bpp=0.207 enc= 630.1 Mpx/s dec=1363.6 Mpx/s
+term2_cargo_0.png  2560x1440  G=  3399 photo=  1/240  bpp=0.356 enc= 497.9 Mpx/s dec=1073.3 Mpx/s
+term2_cargo_1.png  1366x768   G=   715 photo=  0/66   bpp=0.401 enc= 344.5 Mpx/s dec= 954.2 Mpx/s
+term2_diff_0.png  1920x1080  G=   535 photo=  0/135  bpp=0.293 enc= 476.8 Mpx/s dec=1202.3 Mpx/s
+term2_diff_1.png  2560x1440  G=  1916 photo=  0/240  bpp=0.302 enc= 466.5 Mpx/s dec=1170.9 Mpx/s
+term2_git_0.png  2560x1440  G=  1172 photo=  0/240  bpp=0.255 enc= 499.8 Mpx/s dec=1262.0 Mpx/s
+term2_git_1.png  1366x768   G=   778 photo=  0/66   bpp=0.392 enc= 323.6 Mpx/s dec= 958.2 Mpx/s
+term2_grep_0.png  3840x2160  G=  1153 photo=  0/510  bpp=0.610 enc= 256.6 Mpx/s dec= 592.0 Mpx/s
+term2_grep_1.png  1920x1080  G=  3903 photo= 10/135  bpp=1.755 enc= 141.4 Mpx/s dec= 323.0 Mpx/s
+term2_hexdump_0.png  1366x768   G=   985 photo=  0/66   bpp=0.067 enc=1105.1 Mpx/s dec=3031.5 Mpx/s
+term2_hexdump_1.png  3840x2160  G=   506 photo=  0/510  bpp=0.008 enc= 980.7 Mpx/s dec=2074.1 Mpx/s
+term2_json_0.png  3840x2160  G=   530 photo=  0/510  bpp=0.082 enc= 872.7 Mpx/s dec=1272.5 Mpx/s
+term2_json_1.png  1920x1080  G=   539 photo=  0/135  bpp=0.126 enc= 784.9 Mpx/s dec=1901.7 Mpx/s
+term2_ls_0.png  1920x1080  G=  3682 photo=  6/135  bpp=1.073 enc= 219.9 Mpx/s dec= 474.1 Mpx/s
+term2_ls_1.png  2560x1440  G=  1187 photo=  0/240  bpp=0.482 enc= 276.6 Mpx/s dec= 697.1 Mpx/s
+term2_man_0.png  1920x1080  G=   498 photo=  0/135  bpp=0.054 enc= 935.0 Mpx/s dec=2574.3 Mpx/s
+term2_man_1.png  2560x1440  G=   545 photo=  0/240  bpp=0.038 enc= 862.8 Mpx/s dec=2289.1 Mpx/s
+term2_ps_0.png  1366x768   G=   550 photo=  0/66   bpp=1.348 enc= 106.7 Mpx/s dec= 351.3 Mpx/s
+term2_ps_1.png  3840x2160  G=   508 photo=  0/510  bpp=0.960 enc= 138.4 Mpx/s dec= 423.8 Mpx/s
+term2_top_0.png  2560x1440  G=   577 photo=  0/240  bpp=0.404 enc= 341.7 Mpx/s dec= 804.2 Mpx/s
+term2_top_1.png  1366x768   G=  2092 photo=  1/66   bpp=1.035 enc= 191.2 Mpx/s dec= 560.0 Mpx/s
+term2_vim_0.png  1366x768   G=  1275 photo=  0/66   bpp=0.497 enc= 326.4 Mpx/s dec= 855.4 Mpx/s
+term2_vim_1.png  3840x2160  G=  9824 photo= 14/510  bpp=0.397 enc= 331.1 Mpx/s dec= 535.3 Mpx/s
+term2_vimsplit_0.png  3840x2160  G=  2579 photo=  3/510  bpp=0.076 enc= 477.5 Mpx/s dec=1350.0 Mpx/s
+term2_vimsplit_1.png  1920x1080  G=   572 photo=  0/135  bpp=0.061 enc= 498.1 Mpx/s dec=2101.5 Mpx/s
+webold_code_0_dpr125.png  1920x1080  G=  1384 photo=  0/135  bpp=0.293 enc= 356.7 Mpx/s dec= 954.8 Mpx/s
+webold_code_1_phone.png  1170x2531  G=  1583 photo=  0/200  bpp=0.554 enc= 190.2 Mpx/s dec= 580.3 Mpx/s
+webold_code_2_full.png  1440x2305  G=   987 photo=  0/228  bpp=0.457 enc= 206.3 Mpx/s dec= 671.7 Mpx/s
+webold_code_3_dpr15.png  1920x1080  G=  1096 photo=  0/135  bpp=0.347 enc= 285.6 Mpx/s dec= 854.9 Mpx/s
+webold_code_4_dpr125.png  1920x1080  G=  1572 photo=  0/135  bpp=0.375 enc= 285.0 Mpx/s dec= 861.7 Mpx/s
+webold_code_5_phone.png  1170x2531  G=  1239 photo=  0/200  bpp=0.556 enc= 181.6 Mpx/s dec= 546.6 Mpx/s
+webold_code_6_full.png  1440x900   G=    16 photo=  0/96   bpp=0.005 enc=1243.2 Mpx/s dec=3077.6 Mpx/s
+webold_code_7_dpr15.png  1920x1080  G=   988 photo=  0/135  bpp=0.355 enc= 378.0 Mpx/s dec= 962.8 Mpx/s
+webold_dash_0_dpr125.png  1920x1080  G=  3665 photo=  2/135  bpp=0.428 enc= 490.5 Mpx/s dec=1065.3 Mpx/s
+webold_dash_1_phone.png  1170x2531  G=  4526 photo=  4/200  bpp=0.445 enc= 421.5 Mpx/s dec= 648.5 Mpx/s
+webold_dash_2_full.png  1440x1432  G=  2285 photo=  0/144  bpp=0.334 enc= 326.7 Mpx/s dec= 912.6 Mpx/s
+webold_dash_3_dpr15.png  1920x1080  G=  3705 photo=  2/135  bpp=0.457 enc= 298.2 Mpx/s dec= 714.2 Mpx/s
+webold_docs_0_dpr125.png  1920x1080  G=   521 photo=  0/135  bpp=0.317 enc= 280.8 Mpx/s dec=1065.9 Mpx/s
+webold_docs_1_phone.png  1170x2531  G=   550 photo=  0/200  bpp=0.351 enc= 291.9 Mpx/s dec= 709.3 Mpx/s
+webold_docs_2_full.png  1440x4792  G=   512 photo=  0/456  bpp=0.297 enc= 366.3 Mpx/s dec= 741.3 Mpx/s
+webold_docs_3_dpr15.png  1920x1080  G=   501 photo=  0/135  bpp=0.436 enc= 208.1 Mpx/s dec= 622.9 Mpx/s
+webold_docs_4_dpr125.png  1920x1080  G=   516 photo=  0/135  bpp=0.253 enc= 459.0 Mpx/s dec=1279.6 Mpx/s
+webold_docs_5_phone.png  1170x2531  G=   519 photo=  0/200  bpp=0.437 enc= 310.9 Mpx/s dec= 852.0 Mpx/s
+webold_grid_0_full.png  1440x1151  G=   466 photo=  0/108  bpp=0.914 enc= 152.2 Mpx/s dec= 512.2 Mpx/s
+webold_grid_1_dpr15.png  1920x1080  G=   475 photo=  0/135  bpp=0.781 enc= 182.8 Mpx/s dec= 521.0 Mpx/s
+webold_grid_2_dpr125.png  1920x1080  G=   520 photo=  0/135  bpp=0.744 enc= 171.6 Mpx/s dec= 568.1 Mpx/s
+webold_mixed_0_phone.png  1170x2531  G=   942 photo= 93/200  bpp=4.106 enc= 121.7 Mpx/s dec= 132.6 Mpx/s
+webold_mixed_1_full.png  1440x1148  G=  3115 photo= 59/108  bpp=5.513 enc= 106.1 Mpx/s dec= 125.3 Mpx/s
+webold_mixed_2_dpr15.png  1920x1080  G=  4369 photo= 71/135  bpp=3.582 enc=  99.7 Mpx/s dec= 130.8 Mpx/s
+webold_mixed_3_dpr125.png  1920x1080  G=  5107 photo= 71/135  bpp=4.010 enc= 102.7 Mpx/s dec= 132.7 Mpx/s
+webold_term_0_phone.png  1170x2531  G=   790 photo=  0/200  bpp=1.274 enc= 127.4 Mpx/s dec= 370.4 Mpx/s
+webold_term_1_full.png  1440x1464  G=   733 photo=  0/144  bpp=1.514 enc= 107.9 Mpx/s dec= 314.1 Mpx/s
+webold_term_2_dpr15.png  1920x1080  G=   831 photo=  0/135  bpp=1.262 enc= 116.4 Mpx/s dec= 335.3 Mpx/s
+
+all round trips bit-exact (90 files)
+  app    0.363 bpp   enc  358.9 Mpx/s   dec  706.4 Mpx/s
+  desk   4.710 bpp   enc   91.9 Mpx/s   dec   92.4 Mpx/s
+  office 0.525 bpp   enc  248.3 Mpx/s   dec  751.4 Mpx/s
+  readme 0.246 bpp   enc  461.4 Mpx/s   dec  721.8 Mpx/s
+  rustdoc 0.242 bpp   enc  586.4 Mpx/s   dec 1240.9 Mpx/s
+  term2  0.390 bpp   enc  339.5 Mpx/s   dec  818.2 Mpx/s
+  webold 1.007 bpp   enc  204.9 Mpx/s   dec  431.5 Mpx/s
+  ALL    0.843 bpp   enc 264.3 Mpx/s   dec 440.4 Mpx/s   (1 thread(s))
+  peak heap: encode 1.32x raw, decode 1.12x raw (decode includes its output)

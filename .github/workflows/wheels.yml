@@ -1,0 +1,73 @@
+name: Wheels
+
+# Builds and tests one wheel per platform (the library is loaded with ctypes, so a wheel serves
+# every Python 3). Runs on version tags, on manual start, and when the Python package or the
+# C ABI changes. Wheels are kept as artifacts. A version tag (vX.Y.Z, equal to the package
+# version) also publishes them to PyPI via trusted publishing (no token; environment "pypi").
+on:
+  push:
+    tags: ["v*"]
+    paths:
+      - "scx/python/**"
+      - "scx/scx-capi/**"
+      - ".github/workflows/wheels.yml"
+  pull_request:
+    paths:
+      - "scx/python/**"
+      - "scx/scx-capi/**"
+      - ".github/workflows/wheels.yml"
+  workflow_dispatch:
+
+jobs:
+  wheels:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-latest, archs: x86_64 }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, archs: aarch64 }
+          - { name: macos-arm64, os: macos-latest, archs: arm64, target: aarch64-apple-darwin }
+          - { name: macos-x86_64, os: macos-latest, archs: x86_64, target: x86_64-apple-darwin }
+          - { name: windows-amd64, os: windows-latest, archs: AMD64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust target for macOS
+        if: runner.os == 'macOS'
+        run: rustup target add ${{ matrix.target }}
+      - uses: pypa/cibuildwheel@v4.4.0
+        with:
+          package-dir: scx/python
+          output-dir: wheelhouse
+        env:
+          CIBW_ARCHS: ${{ matrix.archs }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.name }}
+          path: wheelhouse/*.whl
+
+  publish:
+    name: Publish to PyPI
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: wheels
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/scx-codec
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag must match the package version
+        run: |
+          v=$(python3 -c "import tomllib; print(tomllib.load(open('scx/python/pyproject.toml','rb'))['project']['version'])")
+          test "${GITHUB_REF_NAME}" = "v$v" || { echo "tag ${GITHUB_REF_NAME} != package version v$v"; exit 1; }
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - run: ls -l dist && test "$(ls dist/*.whl | wc -l)" -eq 5
+      - uses: pypa/gh-action-pypi-publish@v1.14.3

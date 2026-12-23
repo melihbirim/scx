@@ -1,0 +1,10 @@
+
+tile=128 depth=16 d2=1 photo=1 cache=0
+  code   scx 0.121 bpp  webp 0.148   -18.1%
+  dash   scx 0.220 bpp  webp 0.209    +5.4%
+  docs   scx 0.101 bpp  webp 0.114   -11.4%
+  grid   scx 0.204 bpp  webp 0.247   -17.3%
+  mixed  scx 2.725 bpp  webp 2.561    +6.4%
+  term   scx 0.220 bpp  webp 0.301   -26.8%
+  ALL    scx 0.519 bpp  webp 0.515    +0.8%   (prototype 9.6 Mpx/s, python+numba, not representative)
+d2=0:   ALL    scx 0.531 bpp  webp 0.515    +3.2%   (prototype 8.8 Mpx/s, python+numba, not representative)

@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SCX stream</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; background: #111; color: #ddd; font: 13px/1.4 system-ui, sans-serif; }
+  header { display: flex; gap: 18px; align-items: baseline; padding: 8px 12px; background: #1b1b1b; border-bottom: 1px solid #333; flex-wrap: wrap; }
+  header b { color: #fff; }
+  .v { font-variant-numeric: tabular-nums; color: #fff; }
+  #status.bad { color: #f77; }
+  main { padding: 12px; }
+  canvas { display: block; max-width: 100%; height: auto; background: #000; box-shadow: 0 0 0 1px #333; }
+  label { user-select: none; }
+</style>
+</head>
+<body>
+<header>
+  <b>SCX stream</b>
+  <span id="status">connecting…</span>
+  <span><span class="v" id="size">–</span></span>
+  <span><span class="v" id="fps">0</span> fps</span>
+  <span><span class="v" id="kb">0</span> KB/frame</span>
+  <span><span class="v" id="mbit">0</span> Mbit/s</span>
+  <span>raw <span class="v" id="ratio">–</span></span>
+  <span>decode <span class="v" id="dec">0</span> ms</span>
+  <span id="verify" hidden>verified <span class="v" id="vok">0</span>, mismatched <span class="v" id="vbad">0</span></span>
+  <label><input type="checkbox" id="fit" checked> fit</label>
+</header>
+<main><canvas id="screen" width="16" height="9"></canvas></main>
+<script type="module">
+import { ScxDecoder } from "./scx.js";
+
+const $ = id => document.getElementById(id);
+const canvas = $("screen"), ctx = canvas.getContext("2d");
+const dec = await ScxDecoder.load("scx_wasm.wasm");
+let st = { frames: 0, bytes: 0, decMs: 0, t: performance.now() }, info = null, pending = [];
+window.scxStats = { frames: 0, verified: 0, mismatched: 0, needKey: 0 };  // read by tests
+
+$("fit").onchange = e => canvas.style.maxWidth = e.target.checked ? "100%" : "none";
+
+async function sha256(bytes) {
+  const h = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return Array.from(h, b => b.toString(16).padStart(2, "0")).join("");
+}
+
+function connect() {
+  const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/stream`);
+  ws.binaryType = "arraybuffer";
+  dec.reset();  // a new connection starts with a key frame
+  ws.onopen = () => setStatus("waiting for a key frame…");
+  ws.onclose = () => { setStatus("disconnected, retrying…", true); setTimeout(connect, 1000); };
+  ws.onmessage = async ev => {
+    if (typeof ev.data === "string") {
+      const m = JSON.parse(ev.data);
+      if (m.type === "hello") { info = m; $("size").textContent = `${m.width}×${m.height}`; $("verify").hidden = !m.verify; }
+      else if (m.type === "sha256") {
+        const copy = pending.shift();
+        if (copy) {  // null: a frame that could not be decoded yet
+          const ok = (await sha256(copy)) === m.hex;
+          window.scxStats[ok ? "verified" : "mismatched"]++;
+          $("vok").textContent = window.scxStats.verified; $("vbad").textContent = window.scxStats.mismatched;
+        }
+      }
+      return;
+    }
+    const bytes = new Uint8Array(ev.data);
+    const t = performance.now();
+    let r;
+    try { r = dec.decode(bytes); } catch (e) { setStatus(e.message, true); return; }
+    st.decMs += performance.now() - t;
+    st.frames++; st.bytes += bytes.length; window.scxStats.frames++;
+    if (r.status === "need-key") { window.scxStats.needKey++; if (info?.verify) pending.push(null); return; }
+    setStatus("live");
+    if (canvas.width !== r.width || canvas.height !== r.height) { canvas.width = r.width; canvas.height = r.height; }
+    ctx.putImageData(new ImageData(r.rgba, r.width, r.height), 0, 0);
+    if (info?.verify) pending.push(ctx.getImageData(0, 0, r.width, r.height).data);  // what the canvas shows
+  };
+}
+
+function setStatus(text, bad = false) { $("status").textContent = text; $("status").className = bad ? "bad" : ""; }
+
+setInterval(() => {
+  const dt = (performance.now() - st.t) / 1000;
+  $("fps").textContent = (st.frames / dt).toFixed(1);
+  $("kb").textContent = st.frames ? (st.bytes / st.frames / 1024).toFixed(1) : "0";
+  $("mbit").textContent = (st.bytes * 8 / dt / 1e6).toFixed(2);
+  $("dec").textContent = st.frames ? (st.decMs / st.frames).toFixed(1) : "0";
+  if (info && st.bytes) $("ratio").textContent = `${Math.round(info.width * info.height * 3 * st.frames / st.bytes)}× smaller`;
+  st = { frames: 0, bytes: 0, decMs: 0, t: performance.now() };
+}, 1000);
+
+connect();
+</script>
+</body>
+</html>

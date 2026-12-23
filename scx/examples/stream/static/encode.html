@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Lossless WebP in the browser</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; background: #111; color: #ddd; font: 13px/1.4 system-ui, sans-serif; }
+  header { display: flex; gap: 14px; align-items: center; padding: 8px 12px; background: #1b1b1b; border-bottom: 1px solid #333; flex-wrap: wrap; }
+  header b { color: #fff; }
+  #drop { margin: 12px; padding: 28px; border: 2px dashed #444; text-align: center; color: #999; }
+  #drop.on { border-color: #8af; color: #fff; }
+  table { margin: 0 12px; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  td, th { padding: 4px 12px; text-align: right; border-bottom: 1px solid #2a2a2a; }
+  td:first-child, th:first-child { text-align: left; }
+  a { color: #8af; }
+  #err { color: #f77; margin: 0 12px; }
+  canvas { display: block; margin: 12px; max-width: calc(100% - 24px); height: auto; box-shadow: 0 0 0 1px #333; }
+</style>
+</head>
+<body>
+<header>
+  <b>Lossless WebP encoder (WebAssembly)</b>
+  <label>level <select id="level">
+    <option value="0">0 fastest</option><option value="1" selected>1 default</option>
+    <option value="2">2</option><option value="3">3</option><option value="4">4 smallest</option>
+  </select></label>
+  <input type="file" id="file" accept="image/*">
+</header>
+<div id="drop">Drop, paste (Ctrl+V) or choose a screenshot. Nothing leaves this page.</div>
+<div id="err"></div>
+<table id="out" hidden>
+  <tr><th>format</th><th>bytes</th><th>bits/pixel</th><th>encode ms</th><th></th></tr>
+</table>
+<canvas id="view" hidden></canvas>
+<script type="module">
+import { ScxEncoder, ScxDecoder } from "./scx.js";
+
+const $ = id => document.getElementById(id);
+const wasm = await (await fetch("scx_wasm.wasm")).arrayBuffer();
+const enc = await ScxEncoder.load(wasm), dec = await ScxDecoder.load(wasm);
+let last = null, urls = [];
+window.scxEncodeResult = null;  // read by tests
+
+async function load(blob) {
+  $("err").textContent = "";
+  try {
+    const bmp = await createImageBitmap(blob, { colorSpaceConversion: "none", premultiplyAlpha: "none" });
+    const c = $("view");
+    c.width = bmp.width; c.height = bmp.height; c.hidden = false;
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    ctx.clearRect(0, 0, c.width, c.height);
+    ctx.drawImage(bmp, 0, 0);
+    last = { img: ctx.getImageData(0, 0, c.width, c.height), name: (blob.name || "pasted").replace(/\.[^.]*$/, ""), src: blob };
+    run();
+  } catch (e) { $("err").textContent = String(e); }
+}
+
+function row(t, label, bytes, ms, px, blob, ext) {
+  const tr = t.insertRow();
+  const url = blob ? URL.createObjectURL(blob) : null;
+  if (url) urls.push(url);
+  tr.innerHTML = `<td>${label}</td><td>${bytes.toLocaleString()}</td><td>${(bytes * 8 / px).toFixed(3)}</td><td>${ms}</td>` +
+    `<td>${url ? `<a download="${last.name}.${ext}" href="${url}">save</a>` : ""}</td>`;
+}
+
+function run() {
+  if (!last) return;
+  const { img } = last, w = img.width, h = img.height, px = w * h, level = +$("level").value;
+  urls.forEach(URL.revokeObjectURL); urls = [];
+  const t = $("out");
+  while (t.rows.length > 1) t.deleteRow(1);
+  t.hidden = false;
+  try {
+    let t0 = performance.now();
+    const webp = enc.webp(img.data, w, h, 4, level);
+    const msWebp = performance.now() - t0;
+    t0 = performance.now();
+    const scx = enc.scx(img.data, w, h, 4, 1);
+    const msScx = performance.now() - t0;
+    // the SCX file decodes back to the very same pixels (the WebP output is checked against libwebp in the tests)
+    const back = dec.decode(scx);
+    const same = back.status === "ok" && back.rgba.every((v, i) => v === img.data[i]);
+    row(t, `original (${last.src.type || "?"})`, last.src.size, "–", px, null);
+    row(t, `WebP lossless L${level}`, webp.length, msWebp.toFixed(0), px, new Blob([webp], { type: "image/webp" }), "webp");
+    row(t, `SCX L1${same ? "" : " (round trip FAILED)"}`, scx.length, msScx.toFixed(0), px, new Blob([scx], { type: "application/octet-stream" }), "scx");
+    window.scxEncodeResult = { w, h, webp: webp.length, scx: scx.length, msWebp, msScx, same, webpBytes: webp };
+  } catch (e) { $("err").textContent = String(e); }
+}
+
+$("file").onchange = e => e.target.files[0] && load(e.target.files[0]);
+$("level").onchange = run;
+document.onpaste = e => { const f = [...e.clipboardData.files][0]; if (f) load(f); };
+const d = $("drop");
+d.ondragover = e => { e.preventDefault(); d.classList.add("on"); };
+d.ondragleave = () => d.classList.remove("on");
+d.ondrop = e => { e.preventDefault(); d.classList.remove("on"); const f = e.dataTransfer.files[0]; if (f) load(f); };
+</script>
+</body>
+</html>

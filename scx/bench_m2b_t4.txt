@@ -1,0 +1,37 @@
+code_0.png      3840x2160  G=  1414 photo=  0/510  bpp=0.082 enc= 563.2 Mpx/s dec=1659.7 Mpx/s
+code_1.png      1920x1080  G=  1425 photo=  0/135  bpp=0.181 enc= 330.3 Mpx/s dec=1206.8 Mpx/s
+code_2.png      1920x1080  G=   969 photo=  0/135  bpp=0.198 enc= 291.2 Mpx/s dec= 879.5 Mpx/s
+code_3.png      1920x1080  G=  1386 photo=  0/135  bpp=0.206 enc= 297.2 Mpx/s dec=1052.7 Mpx/s
+code_4.png      3840x2160  G=  1602 photo=  0/510  bpp=0.103 enc= 571.9 Mpx/s dec=2453.5 Mpx/s
+code_5.png      1920x1080  G=  1103 photo=  0/135  bpp=0.199 enc= 344.9 Mpx/s dec= 952.4 Mpx/s
+code_6.png      1920x1080  G=    16 photo=  0/135  bpp=0.002 enc= 797.2 Mpx/s dec=3769.6 Mpx/s
+code_7.png      1920x1080  G=   984 photo=  0/135  bpp=0.185 enc= 407.8 Mpx/s dec=1544.4 Mpx/s
+dash_0.png      3840x2160  G=  3773 photo=  9/510  bpp=0.203 enc= 465.6 Mpx/s dec=1100.5 Mpx/s
+dash_1.png      1920x1080  G=  2289 photo=  2/135  bpp=0.283 enc= 297.9 Mpx/s dec= 690.6 Mpx/s
+dash_2.png      1920x1080  G=  2292 photo=  0/135  bpp=0.282 enc= 339.6 Mpx/s dec=1330.1 Mpx/s
+dash_3.png      1920x1080  G=  2256 photo=  1/135  bpp=0.282 enc= 323.7 Mpx/s dec= 836.8 Mpx/s
+docs_0.png      3840x2160  G=   499 photo=  0/510  bpp=0.077 enc= 977.2 Mpx/s dec=2153.7 Mpx/s
+docs_1.png      1920x1080  G=   506 photo=  0/135  bpp=0.132 enc= 440.6 Mpx/s dec=1480.6 Mpx/s
+docs_2.png      1920x1080  G=   508 photo=  0/135  bpp=0.116 enc= 557.1 Mpx/s dec=1669.4 Mpx/s
+docs_3.png      3840x2160  G=   500 photo=  0/510  bpp=0.100 enc= 740.4 Mpx/s dec=2157.7 Mpx/s
+docs_4.png      1920x1080  G=   511 photo=  0/135  bpp=0.143 enc= 406.8 Mpx/s dec=1659.5 Mpx/s
+docs_5.png      1920x1080  G=   502 photo=  0/135  bpp=0.135 enc= 430.1 Mpx/s dec=1668.5 Mpx/s
+grid_0.png      3840x2160  G=   465 photo=  0/510  bpp=0.158 enc= 450.9 Mpx/s dec=1913.9 Mpx/s
+grid_1.png      1920x1080  G=   465 photo=  0/135  bpp=0.297 enc= 196.2 Mpx/s dec=1219.4 Mpx/s
+grid_2.png      1920x1080  G=   460 photo=  0/135  bpp=0.292 enc= 198.4 Mpx/s dec=1250.6 Mpx/s
+mixed_0.png     3840x2160  G=  7295 photo=239/510  bpp=2.352 enc= 109.2 Mpx/s dec= 223.6 Mpx/s
+mixed_1.png     1920x1080  G=  5212 photo= 52/135  bpp=3.383 enc= 108.8 Mpx/s dec= 227.8 Mpx/s
+mixed_2.png     1920x1080  G=  2715 photo= 54/135  bpp=2.904 enc= 103.0 Mpx/s dec= 235.5 Mpx/s
+mixed_3.png     1920x1080  G=  4127 photo= 55/135  bpp=2.794 enc=  96.5 Mpx/s dec= 219.5 Mpx/s
+term_0.png      1920x1080  G=   733 photo=  1/135  bpp=0.249 enc= 177.0 Mpx/s dec= 940.3 Mpx/s
+term_1.png      1920x1080  G=   733 photo=  0/135  bpp=0.216 enc= 196.4 Mpx/s dec=1306.4 Mpx/s
+term_2.png      1920x1080  G=   733 photo=  0/135  bpp=0.219 enc= 185.4 Mpx/s dec=1353.5 Mpx/s
+
+all round trips bit-exact (28 files)
+  code   0.122 bpp   enc  458.6 Mpx/s   dec 1569.7 Mpx/s
+  dash   0.237 bpp   enc  389.3 Mpx/s   dec  995.8 Mpx/s
+  docs   0.103 bpp   enc  654.2 Mpx/s   dec 1939.4 Mpx/s
+  grid   0.204 bpp   enc  315.7 Mpx/s   dec 1617.4 Mpx/s
+  mixed  2.641 bpp   enc  106.3 Mpx/s   dec  225.2 Mpx/s
+  term   0.228 bpp   enc  185.9 Mpx/s   dec 1168.3 Mpx/s
+  ALL    0.510 bpp   enc 291.9 Mpx/s   dec 823.6 Mpx/s   (4 thread(s))

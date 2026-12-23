@@ -1,0 +1,11 @@
+[package]
+name = "scx-webp"
+description = "Fast WebP lossless encoder for screenshots (standard WebP output)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+image-webp = "0.2"

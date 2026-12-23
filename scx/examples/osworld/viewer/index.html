@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OSWorld agent runs, step by step</title>
+<style>
+  :root {
+    --surround: #b4babc; --panel: #e6e9e9; --ink: #14181a; --soft: #454e52; --line: #929a9d;
+    --mark: #1a3fc4; --good: #0a5f34; --bad: #8f1d1d;
+    color-scheme: light;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100dvh; background: var(--surround); color: var(--ink);
+    font: 1rem/1.45 "Avenir Next", "Segoe UI", Ubuntu, system-ui, sans-serif;
+    display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr) 21rem;
+  }
+  header {
+    grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: .5rem 1.25rem; align-items: baseline;
+    padding: .75rem 1.25rem; background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  h1 { margin: 0 auto 0 0; font-size: 1.25rem; font-weight: 600; }
+  label { color: var(--soft); display: flex; gap: .4rem; align-items: baseline; max-width: 100%; }
+  select, button, input { font: inherit; accent-color: var(--mark); }
+  select { color: var(--ink); min-width: 0; max-width: 30rem; }
+  a { color: var(--mark); }
+  :focus-visible { outline: 3px solid var(--mark); outline-offset: 2px; }
+
+  main { padding: 1.25rem; min-width: 0; }
+  main > * { max-width: calc((100dvh - 18.5rem) * 16 / 9); min-width: min(100%, 30rem); margin-inline: auto; }
+  #task { margin-block: 0 .75rem; font-size: 1.25rem; line-height: 1.35; max-height: 6em; overflow-y: auto; overflow-wrap: anywhere; }
+  #task:empty { display: none; }
+  .stage { overflow: auto; background: #7d8587; }
+  .screen { position: relative; }
+  .screen canvas, .screen svg { display: block; width: 100%; height: auto; }
+  .screen svg { position: absolute; inset: 0; height: 100%; pointer-events: none; }
+  .stage.actual { max-height: calc(100dvh - 18.5rem); min-height: 16rem; }
+  .stage.actual .screen { width: 1920px; }
+  svg * { fill: none; stroke-linecap: round; }
+  .halo { stroke: #fff; stroke-width: 8; }
+  .ring { stroke: var(--mark); stroke-width: 4; }
+
+  .controls { display: flex; gap: .75rem; align-items: center; margin-top: .75rem; }
+  .controls input { flex: 1; min-width: 4rem; }
+  .count { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  button { padding: .3rem .8rem; border: 1px solid var(--soft); border-radius: 4px; background: var(--panel); color: var(--ink); cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  button[aria-pressed=true] { background: var(--mark); border-color: var(--mark); color: #fff; }
+  #action { margin-top: .75rem; font-size: 1.25rem; line-height: 1.35; overflow-wrap: anywhere; white-space: pre-wrap; max-height: 6.8em; overflow-y: auto; }
+  #about { margin-top: .25rem; color: #2f383b; }
+  #about.bad { color: var(--bad); font-weight: 600; }
+
+  aside { background: var(--panel); border-left: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; max-height: calc(100dvh - 3.6rem); }
+  h2 { margin: 0; padding: .75rem 1rem .5rem; font-size: 1rem; font-weight: 600; }
+  .solved { color: var(--good); } .failed { color: var(--bad); }
+  ol { position: relative; margin: 0; padding: 0; list-style: none; overflow-y: auto; }
+  ol button {
+    display: grid; grid-template-columns: 2.25rem minmax(0, 1fr); width: 100%; padding: .4rem 1rem .4rem .5rem;
+    border: 0; border-radius: 0; background: none; text-align: left;
+  }
+  ol button span:first-child { color: var(--soft); font-variant-numeric: tabular-nums; text-align: right; padding-right: .75rem; }
+  ol button span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  ol button:hover { background: #d3d8d9; }
+  ol button:focus-visible { outline-offset: -3px; }
+  ol button[aria-current] { background: var(--mark); color: #fff; }
+  ol button[aria-current] span:first-child { color: #fff; }
+
+  @media (max-width: 56rem) {
+    body { display: block; }
+    main { padding: .75rem; }
+    main > * { max-width: none; }
+    aside { border: 0; border-top: 1px solid var(--line); max-height: none; }
+    ol { max-height: 60dvh; }
+    .controls { flex-wrap: wrap; }
+    .controls input { flex: 1 0 100%; order: -1; }
+    .count { margin-right: auto; }
+    #task { font-size: 1.125rem; max-height: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>OSWorld agent runs, step by step</h1>
+  <label>App <select id="app"></select></label>
+  <label>Run <select id="run"></select></label>
+  <a href="https://huggingface.co/datasets/m1im/osworld-verified-scx" target="_blank" rel="noopener">Get the dataset</a>
+</header>
+<main>
+  <p id="task"></p>
+  <div class="stage" id="stage">
+    <div class="screen">
+      <canvas id="canvas" width="1920" height="1080" role="img" aria-label="Screen after this step"></canvas>
+      <svg id="mark" viewBox="0 0 1280 720" aria-hidden="true"></svg>
+    </div>
+  </div>
+  <div class="controls">
+    <button id="back" disabled>Back</button>
+    <button id="next" disabled>Next</button>
+    <input id="pos" type="range" min="0" max="0" value="0" disabled aria-label="Step">
+    <span class="count" id="count"></span>
+    <button id="actual" aria-pressed="false">Actual size</button>
+  </div>
+  <div id="action" aria-live="polite"></div>
+  <div id="about">Loading the list of runs</div>
+</main>
+<aside>
+  <h2 id="score">Steps</h2>
+  <ol id="steps"></ol>
+</aside>
+
+<script type="module">
+import { ScxDecoder, ScxSequence } from "./scx.js";
+
+const DATA = "https://huggingface.co/datasets/m1im/osworld-verified-scx/resolve/main/";
+const APPS = { chrome: "Chrome", gimp: "GIMP", libreoffice_calc: "LibreOffice Calc", libreoffice_impress: "LibreOffice Impress",
+  libreoffice_writer: "LibreOffice Writer", multi_apps: "Several apps", os: "Ubuntu desktop", thunderbird: "Thunderbird", vlc: "VLC", vs_code: "VS Code" };
+const $ = id => document.getElementById(id);
+const ctx = $("canvas").getContext("2d");
+let rows = [], row, seq, steps = [], at = 0, dec, loading;
+
+const size = n => n < 1e6 ? `${Math.round(n / 1e3)} KB` : `${(n / 1e6).toFixed(1)} MB`;
+const count = (n, what) => `${n} ${what}${n === 1 ? "" : "s"}`;
+const short = s => (s = s.trim().replace(/\s+/g, " ")).length > 60 ? s.slice(0, 58).trimEnd() + "…" : s;
+const verdict = s => s === 1 ? "solved" : s === 0 ? "not solved" : `partly solved (${s.toFixed(2)})`;
+
+// The log's action, in words. Past tense: each screenshot was taken after its action.
+function words(a) {
+  if (a === "DONE") return "Said the task is done";
+  if (a === "FAIL") return "Said the task can't be done";
+  const i = a?.input;
+  if (!i) return String(a);
+  const held = i.text ? `, holding ${i.text}` : "";
+  switch (i.action) {
+    case "left_click": return "Clicked" + held;
+    case "right_click": return "Right-clicked" + held;
+    case "double_click": return "Double-clicked" + held;
+    case "triple_click": return "Triple-clicked" + held;
+    case "left_click_drag": return "Dragged";
+    case "mouse_move": return "Moved the mouse";
+    case "scroll": return `Scrolled ${i.scroll_direction}`;
+    case "key": return `Pressed ${i.text}`;
+    case "type": return `Typed “${i.text}”`;
+    case "wait": return "Waited";
+    case "screenshot": return "Looked at the screen";
+    default: return i.action + (i.text ? ` ${i.text}` : "");
+  }
+}
+
+// Where the action happened. The log uses a 1280×720 screen, as the svg's viewBox does.
+function mark(i) {
+  $("mark").replaceChildren();
+  if (!i?.coordinate) return;
+  const [x, y] = i.coordinate, [x0, y0] = i.start_coordinate ?? i.coordinate;
+  for (const c of ["halo", "ring"]) {
+    for (const [tag, at] of [["line", { x1: x0, y1: y0, x2: x, y2: y }], ["circle", { cx: x, cy: y, r: 20 }]]) {
+      if (tag === "line" && !i.start_coordinate) continue;
+      const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+      e.setAttribute("class", c);
+      for (const k in at) e.setAttribute(k, at[k]);
+      $("mark").append(e);
+    }
+  }
+  const s = $("stage");
+  if (s.classList.contains("actual")) s.scrollTo(x * 1.5 - s.clientWidth / 2, y * 1.5 - s.clientHeight / 2);
+}
+
+function show(k) {
+  at = Math.max(0, Math.min(k, steps.length - 1));
+  const s = steps[at], f = seq.frame(s.frame);
+  if ($("canvas").width !== f.width || $("canvas").height !== f.height) { $("canvas").width = f.width; $("canvas").height = f.height; }
+  ctx.putImageData(new ImageData(f.rgba, f.width, f.height), 0, 0);
+  mark(s.action?.input);
+  $("action").textContent = words(s.action);
+  $("count").textContent = `${at + 1} of ${steps.length}`;
+  $("pos").value = at;
+  $("back").disabled = at === 0;
+  $("next").disabled = at === steps.length - 1;
+  const list = $("steps");
+  list.querySelector("[aria-current]")?.removeAttribute("aria-current");
+  const b = list.children[at].firstChild;
+  b.setAttribute("aria-current", "step");
+  list.scrollTop = b.offsetTop - list.clientHeight / 2;
+  history.replaceState(null, "", `#${row.domain}/${row.task_id}/${at + 1}`);
+}
+
+const get = async (path, signal) => {
+  const r = await fetch(DATA + path, { signal });
+  if (!r.ok) throw new Error(`Hugging Face answered ${r.status}`);
+  return r;
+};
+
+async function open(r, k = 0) {
+  loading?.abort();
+  const mine = loading = new AbortController();
+  for (const id of ["back", "next", "pos"]) $(id).disabled = true;
+  $("about").className = "";
+  $("about").textContent = `Loading ${size(r.scxq_bytes)}`;
+  try {
+    const [file, index, log] = await Promise.all([
+      get(`${r.run}.scxq`, mine.signal).then(x => x.arrayBuffer()),
+      get(`${r.run}.scxq.json`, mine.signal).then(x => x.json()),
+      get(`${r.run}/traj.jsonl`, mine.signal).then(x => x.text()),
+    ]);
+    dec ??= await ScxDecoder.load();
+    if (mine.signal.aborted) return;
+    // ponytail: one .scxq per run, true for this dataset; runs that change size have several
+    const frame = Object.fromEntries(index.images.map(i => [i.name, i.frame]));
+    row = r;
+    $("task").textContent = `Task: ${r.task.trim()}`;
+    steps = log.trim().split("\n").map(l => JSON.parse(l)).map(s => ({ action: s.action, frame: frame[s.screenshot_file] }));
+    seq = new ScxSequence(dec, new Uint8Array(file));
+    $("score").textContent = `${count(steps.length, "step")}, ${verdict(r.score)}`;
+    $("score").className = r.score === 1 ? "solved" : r.score === 0 ? "failed" : "";
+    $("steps").replaceChildren(...steps.map((s, n) => {
+      const li = document.createElement("li"), b = document.createElement("button");
+      for (const t of [n + 1, words(s.action)]) b.append(Object.assign(document.createElement("span"), { textContent: t }));
+      b.onclick = () => show(n);
+      li.append(b);
+      return li;
+    }));
+    $("pos").max = steps.length - 1;
+    $("pos").disabled = false;
+    show(k);
+    $("about").textContent = `The screen after this step. ${count(steps.length, "screenshot")} in ${size(r.scxq_bytes)}, lossless. As PNG: ${size(r.png_bytes)}.`;
+  } catch (e) {
+    if (mine.signal.aborted) return;
+    $("about").className = "bad";
+    $("about").textContent = `This run did not load: ${e.message}. Check your connection, then choose the run again.`;
+  }
+}
+
+function listRuns(app) {
+  $("app").value = app;
+  $("run").replaceChildren(...rows.filter(r => r.domain === app).map(r =>
+    new Option(short(r.task), r.task_id)));
+}
+
+// #chrome/<task id>/<step>: the address always points at the step on screen
+function fromAddress() {
+  const [app, id, k] = decodeURIComponent(location.hash.slice(1)).split("/");
+  const asked = rows.find(r => r.domain === app && r.task_id === id), r = asked ?? rows.find(r => r.task_id.startsWith("3299584d"));
+  listRuns(r.domain);
+  $("run").value = r.task_id;
+  open(r, asked ? (parseInt(k) || 1) - 1 : 0);
+}
+
+$("app").onchange = e => { listRuns(e.target.value); $("run").onchange(); };
+$("run").onchange = () => open(rows.find(r => r.domain === $("app").value && r.task_id === $("run").value));
+$("back").onclick = () => show(at - 1);
+$("next").onclick = () => show(at + 1);
+$("pos").oninput = e => show(Number(e.target.value));
+$("actual").onclick = () => {
+  const on = $("stage").classList.toggle("actual");
+  $("actual").setAttribute("aria-pressed", on);
+  mark(steps[at]?.action?.input);
+};
+document.onkeydown = e => {
+  if ($("pos").disabled || e.altKey || e.ctrlKey || e.metaKey || e.target.matches("select, input")) return;
+  if (e.key === "ArrowLeft") show(at - 1);
+  if (e.key === "ArrowRight") show(at + 1);
+};
+window.onhashchange = fromAddress;
+
+try {
+  rows = (await (await get("runs.jsonl")).text()).trim().split("\n").map(l => JSON.parse(l));
+  $("app").replaceChildren(...Object.keys(APPS).map(a => new Option(`${APPS[a]} (${rows.filter(r => r.domain === a).length})`, a)));
+  fromAddress();
+} catch (e) {
+  $("about").className = "bad";
+  $("about").textContent = `The list of runs did not load: ${e.message}. Check your connection, then reload the page.`;
+}
+</script>
+</body>
+</html>

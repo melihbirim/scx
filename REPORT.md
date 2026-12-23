@@ -1,0 +1,73 @@
+# SCX benchmarks
+
+Every output below was decoded and compared with its source pixels. KB is 1000 bytes. Scripts and raw
+outputs: `corpus2/`, `bench.py`.
+
+## Stored agent runs
+
+**OSWorld:** all 361 runs of `claude-4-sonnet-20250514-50steps.zip`
+([source](https://huggingface.co/datasets/xlangai/ubuntu_osworld_verified_trajs)), 8,748 screenshots,
+1920×1080, 1 to 50 steps. **GUI-360:** 12 Excel runs, 278 screenshots, 1040×736. SCX level 5.
+
+| KB per screenshot | OSWorld | GUI-360 | OSWorld runs where SCX group mode is smaller |
+|---|---|---|---|
+| **SCX, group mode** (`-g 60`, `scx pack`) | **45.8** | **3.17** | |
+| SCX, key frames (`-k 60`, the default) | 58.5 | 4.52 | 320 of 361 |
+| zstd -19 with a long window, raw pixels | 53.4 | 3.47 | 200 of 361 |
+| Animated WebP, libwebp `minimize_size` | 59.1 | | 286 of 361 |
+| AV1 lossless, slowest preset | | 12.7 | |
+| One lossless WebP per screenshot | 283 | 22.4 | |
+| The original PNGs | 405 | 65.4 | |
+
+- As files: 3.54 GB of PNG to 405 MB, 8.7x smaller, action logs included.
+  The runs vary a lot: 1.3x to 60.6x, median 7.9x.
+  [Dataset](https://huggingface.co/datasets/m1im/osworld-verified-scx),
+  [viewer](https://huggingface.co/spaces/m1im/osworld-agent-runs), scripts in `scx/examples/osworld`.
+- One WebP per screenshot on OSWorld is measured on every 8th screenshot (1,094).
+- Encode, one thread, Apple M2 Pro: 187 Mpx/s in group mode, 122 with key frames (GUI-360).
+  zstd -19 is about 8x slower than group mode.
+- Group mode keeps up to 60 frames in memory, 373 MB at 1080p, when writing and reading.
+
+## Single screenshots
+
+| Bits per pixel | 28 web pages | 8 desktops with photo wallpaper | OSWorld, every 8th |
+|---|---|---|---|
+| SCX | 0.502 | 3.90 | 1.11 |
+| WebP lossless (libwebp default) | 0.515 | 3.54 | 1.09 |
+| SCX against WebP | 2% smaller | 10% larger | 2% larger |
+
+Encode speed on 60 OSWorld screenshots, one thread, Apple M2 Pro: SCX 37 Mpx/s, libwebp
+3.0 Mpx/s: 12x.
+
+## The WebP encoder (`scx-webp`)
+
+90 screenshots, 319 Mpx, one thread. Standard WebP files.
+
+| | Bits per pixel | Encode Mpx/s |
+|---|---|---|
+| libwebp default (z6) | 0.529 | 11.3 |
+| **scx-webp level 1** | **0.528** | **36** |
+| libwebp z9 | 0.511 | 0.7 |
+| **scx-webp level 4** | **0.509** | **1.1** |
+
+## Recording a browser session
+
+`scx.record`, one frame per screen change, 720p. Lossy H.264 is x264 veryfast, CRF 23.
+
+| | Chat with streaming text, 58 s | Eight live websites, 143 s |
+|---|---|---|
+| **SCX, pixel-exact** | **0.50 MB** | **10.90 MB** |
+| H.264, lossy | 1.6 MB | 4.46 MB |
+| Animated WebP, lossless | | 11.18 MB |
+| PNG frames from Chrome | 53.72 MB | 79.88 MB |
+
+## Where SCX is not the best
+
+- **Photos.** They have to be stored exactly. On news photos and maps, lossy H.264 is about 3.5x smaller.
+- **Desktop screenshots, one at a time.** Larger than WebP, see above.
+- **Runs without photos.** zstd -19 with a long window is smaller on 161 of the 361 runs. 90% of SCX's lead
+  comes from the 74 runs where zstd needs over 100 KB per screenshot.
+- **Default mode on agent runs.** The size of animated WebP. Group mode is what makes it smaller.
+- **Downscaled phone captures** gain about 1.1x over WebP, frames taken from video about 1.5x.
+
+Measured on one agent and one operating system (OSWorld), one app (GUI-360) and generated pages.

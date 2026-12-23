@@ -1,0 +1,134 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: scx
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: scx
+      - run: cargo test --release
+
+  c-and-python:
+    name: C ABI and Python (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: scx
+      - name: Build the C library
+        working-directory: scx
+        run: cargo build --release -p scx-capi
+      - name: C test, static and dynamic, under valgrind
+        working-directory: scx
+        run: |
+          sudo apt-get install -y -qq valgrind
+          gcc -O2 -Wall -Wextra -std=c11 -Iscx-capi/include scx-capi/tests/smoke.c target/release/libscx.a -lpthread -ldl -lm -o smoke_static
+          gcc -O2 -Wall -std=c11 -Iscx-capi/include scx-capi/tests/smoke.c -Ltarget/release -lscx -o smoke_dyn
+          ./smoke_static
+          LD_LIBRARY_PATH=target/release ./smoke_dyn
+          valgrind --leak-check=full --errors-for-leak-kinds=definite,indirect --error-exitcode=9 -q ./smoke_static > /dev/null
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Python tests (from source)
+        working-directory: scx/python
+        run: |
+          pip install numpy pytest pillow
+          SCX_LIBRARY=../target/release/libscx.so PYTHONPATH=. pytest -q tests
+
+  wasm:
+    name: WebAssembly decoder and encoders (Node)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: scx
+      - name: Build the decoder (wasm) and the C library (for the reference frames)
+        working-directory: scx
+        run: |
+          cargo build --release --target wasm32-unknown-unknown -p scx-wasm
+          cargo build --release -p scx-capi
+          cp target/wasm32-unknown-unknown/release/scx_wasm.wasm examples/stream/static/
+          ls -l examples/stream/static/scx_wasm.wasm
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Decode natively coded sequences in wasm, bit-exact
+        working-directory: scx/examples/stream
+        run: |
+          pip install numpy
+          mkdir -p /tmp/ref
+          SCX_LIBRARY=../../target/release/libscx.so PYTHONPATH=../../python python test/make_ref.py /tmp/ref
+          node test/wasm_test.mjs /tmp/ref
+      - name: Encode in wasm (WebP and SCX), byte-identical to native
+        working-directory: scx/examples/stream
+        run: |
+          pip install pillow
+          mkdir -p /tmp/png
+          python - <<'PY'
+          import numpy as np
+          from PIL import Image
+          rng = np.random.default_rng(3)
+          y, x = np.mgrid[0:300, 0:420]
+          ui = np.where((x // 7 + y // 11) % 6 == 0, 40, 235).astype(np.uint8)
+          img = np.stack([ui, ui, ui, np.full_like(ui, 255)], -1)
+          img[100:200, 50:250, :3] = rng.integers(0, 256, (100, 200, 3), dtype=np.uint8)
+          Image.fromarray(img).save("/tmp/png/ui_rgba.png")
+          Image.fromarray(img[:, :, :3]).save("/tmp/png/ui_rgb.png")
+          img[:, :, 3] = (x * 3) % 256
+          Image.fromarray(img).save("/tmp/png/alpha.png")
+          PY
+          SCX_LIBRARY=../../target/release/libscx.so PYTHONPATH=../../python python test/enc_ref.py /tmp/png /tmp/enc 0,1,2,3,4
+          node test/enc_test.mjs /tmp/enc
+
+  fuzz:
+    name: Fuzz smoke (60 s per target)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: scx/fuzz
+      - run: cargo install cargo-fuzz --locked
+      - name: Fuzz
+        working-directory: scx/fuzz
+        run: |
+          mkdir -p corpus/decode corpus/roundtrip corpus/seq
+          cargo +nightly fuzz run -O decode corpus/decode seeds regress -- -max_total_time=60 -rss_limit_mb=2048
+          cargo +nightly fuzz run -O roundtrip corpus/roundtrip -- -max_total_time=60 -rss_limit_mb=2048 -max_len=4096
+          cargo +nightly fuzz run -O seq corpus/seq seeds_seq -- -max_total_time=60 -rss_limit_mb=2048 -max_len=65536
+      - name: Keep crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts
+          path: scx/fuzz/artifacts

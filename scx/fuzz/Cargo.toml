@@ -1,0 +1,35 @@
+[package]
+name = "scx-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "BSD-3-Clause"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+scx-core = { path = "../scx-core" }
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "roundtrip"
+path = "fuzz_targets/roundtrip.rs"
+test = false
+doc = false
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "seq"
+path = "fuzz_targets/seq.rs"
+test = false
+doc = false
+bench = false
