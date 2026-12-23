@@ -114,8 +114,9 @@ def _owner(path: Path) -> Optional[Path]:
     return None
 
 
-def _publish(paths: list[Path], tmp) -> None:
-    """Give every finished file its name, or none: on an error the files that were there come back."""
+def _publish(paths: list[Path], stale: list[Path], tmp) -> None:
+    """Give every finished file its name and remove the stale ones, or do nothing: on an error the
+    files that were there come back."""
     old = lambda p: p.with_name(f".{p.name}.old")
     moved, placed = [], []
     try:
@@ -125,6 +126,10 @@ def _publish(paths: list[Path], tmp) -> None:
                 moved.append(p)
             os.replace(tmp(p), p)
             placed.append(p)
+        for p in stale:
+            if p.exists():
+                os.replace(p, old(p))
+                moved.append(p)
     except BaseException:
         for p in placed:
             p.unlink()
@@ -169,7 +174,11 @@ def pack_run(files: list[Path], out: Path, threads: int = 1, force: bool = False
                 raise ScxError(f"{path} is a folder")
             if path.exists() and not force:
                 raise ScxError(f"{path} is already there (-f replaces it)")
-        _publish(written, tmp)
+        stale, n = [], len(parts) + 1  # the run had more screen sizes when it was packed before
+        while _owner(p := out.with_name(f"{out.name[:-5]}.part{n}.scxq")) == meta:
+            stale.append(p)
+            n += 1
+        _publish(written, stale, tmp)
         return written
     finally:
         for writer, path, _ in parts.values():

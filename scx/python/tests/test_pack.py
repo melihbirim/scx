@@ -170,6 +170,33 @@ def test_force_never_takes_a_file_of_another_run(tmp_path, capsys):
     assert not (tmp_path / "runs/a.scxq").exists()
 
 
+def test_force_removes_parts_the_run_no_longer_has(tmp_path, monkeypatch):
+    sizes = [shot(0), shot(1, 90, 60), shot(2, 60, 90)]  # r.scxq, r.part2.scxq, r.part3.scxq
+    write_run(tmp_path / "r", sizes)
+    assert pack.main(["pack", str(tmp_path / "r")]) == 0
+    other = tmp_path / "r.part4.scxq"
+    other.write_bytes(b"not from this run")
+    png = lambda k: tmp_path / f"r/step_{k}_20250722@1641.png"
+    left = lambda: sorted(p.name for p in tmp_path.iterdir() if p.is_file())
+    Image.fromarray(shot(3)).save(png(3))
+    before, real = tree(tmp_path), os.replace
+
+    def replace(a, b):  # r.part3.scxq cannot be moved away: everything must come back
+        if str(a).endswith("r.part3.scxq"):
+            raise OSError("in use")
+        real(a, b)
+
+    monkeypatch.setattr(pack.os, "replace", replace)
+    assert pack.main(["pack", str(tmp_path / "r"), "-f"]) == 1 and tree(tmp_path) == before
+    monkeypatch.setattr(pack.os, "replace", real)
+    assert pack.main(["pack", str(tmp_path / "r"), "-f"]) == 0
+    assert left() == ["r.part2.scxq", "r.part4.scxq", "r.scxq", "r.scxq.json"]
+    Image.fromarray(shot(4)).save(png(2))
+    assert pack.main(["pack", str(tmp_path / "r"), "-f"]) == 0
+    assert left() == ["r.part4.scxq", "r.scxq", "r.scxq.json"] and other.read_bytes() == b"not from this run"
+    assert all(np.array_equal(a, b) for a, b in zip(read_run(tmp_path / "r.scxq").values(), [shot(0), shot(4), shot(3)]))
+
+
 def test_failed_publication_changes_nothing(tmp_path, monkeypatch):
     write_run(tmp_path / "r", [shot(0), shot(1, 90, 60)])
     (tmp_path / "r.scxq.json").mkdir()  # the .json cannot be written
