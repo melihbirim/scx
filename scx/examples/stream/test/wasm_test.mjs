@@ -39,5 +39,15 @@ dec.reset();
 dec.decode(frames[6]); dec.decode(frames[7]);
 try { dec.decode(broken); fail("corruption not detected"); } catch { /* expected */ }
 if (dec.decode(frames[9]).status !== "need-key" || dec.decode(frames[12]).status !== "ok") fail("recovery at the next key frame");
+// a frame refused before its pixels are read must break the chain too, never leave older pixels in it
+for (const at of [0, 4]) { // magic; width
+  const damaged = frames[8].slice();
+  damaged[at] ^= 255;
+  dec.reset();
+  dec.decode(frames[6]); dec.decode(frames[7]);
+  try { if (dec.decode(damaged).status !== "need-key") fail(`damaged header byte ${at} accepted`); } catch { /* expected */ }
+  if (dec.decode(frames[9]).status !== "need-key" || dec.decode(frames[12]).status !== "ok") fail(`recovery after damaged header byte ${at}`);
+}
+try { scxqFrames(Buffer.concat([readFileSync(`${dir}/rgb.scxq`), Buffer.from([0])])); fail("trailing byte accepted"); } catch { /* expected */ }
 console.log(bad ? `${bad} failures` : "wasm decoder: all bit-exact, join and recovery ok");
 process.exit(bad ? 1 : 0);

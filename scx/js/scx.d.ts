@@ -20,6 +20,7 @@ export class ScxDecoder {
   static load(source?: WasmSource, maxPixels?: number): Promise<ScxDecoder>;
   /** Decode the next SCX frame. `rgba` is a view valid until the next call; throws on corrupt data. */
   decode(bytes: Uint8Array): DecodeResult;
+  /** Forget the previous frame: after a reconnect, or when a frame was lost. */
   reset(): void;
   free(): void;
 }
@@ -46,6 +47,6 @@ export function scxToURL(src: ScxSource): Promise<string>;
 export function defineScxImg(tag?: string): void;
 
 export interface OptimizeResult { blob: Blob; type: string; before: number; after: number }
-/** Make an image smaller for the web; never bigger. PNG: lossless WebP. JPEG: browser lossy
- *  WebP if smaller. SVG and others: as is. Browser only. */
+/** Make an image smaller for the web; never bigger. PNG: lossless WebP, unless it has
+ *  transparency. JPEG: browser lossy WebP if smaller. Everything else: as is. Browser only. */
 export function optimize(file: Blob, options?: { quality?: number; level?: 0 | 1 | 2 | 3 | 4 }): Promise<OptimizeResult>;

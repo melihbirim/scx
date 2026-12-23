@@ -66,7 +66,7 @@ Screens and logs show public web pages, test accounts and names from the tasks, 
 ## Load
 
 ```sh
-pip install "scx-codec==0.3.0" huggingface_hub
+pip install "scx-codec==0.3.2" huggingface_hub
 ```
 
 ```python

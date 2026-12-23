@@ -1,9 +1,0 @@
-all round trips bit-exact (90 files, image-webp decoder)
-  app     0.206 bpp   enc  119.1 Mpx/s
-  desk    3.864 bpp   enc   28.6 Mpx/s
-  office  0.309 bpp   enc   85.9 Mpx/s
-  readme  0.181 bpp   enc   97.1 Mpx/s
-  rustdoc 0.177 bpp   enc  130.4 Mpx/s
-  term2   0.128 bpp   enc   96.8 Mpx/s
-  webold  0.706 bpp   enc   65.1 Mpx/s
-  ALL     0.592 bpp   enc 76.4 Mpx/s   Options { pred: -3, flat_pct: 60, modes: [1, 2, 11, 12, 13], pred_bits: 5, cache_bits: 10, cache_bits_pal: 0, min_len: 4, hash_bits: 16, groups: true, photo_groups: 8, chain: 1, nice: 4096, lazy: false, lazy_max: 32, color_tx: true, palette: true }

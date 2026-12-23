@@ -15,9 +15,10 @@
 //   const webp = enc.webp(img.data, w, h, 4, 1);   // Uint8Array: a standard lossless .webp file
 //   const scx = enc.scx(img.data, w, h, 4, 1);      // Uint8Array: an SCX image
 //
-// Frames decode in order; each may be coded against the previous one. After a lost or broken
-// frame, decode returns "need-key" until the next key frame. r.rgba is a view into the decoder's
-// memory, valid until the next call: copy it to keep it.
+// Frames decode in order; each may be coded against the previous one. After a broken frame, decode
+// returns "need-key" until the next key frame. It cannot see that a frame never arrived: if your
+// transport can lose frames, number them and call reset() after a gap. r.rgba is a view into the
+// decoder's memory, valid until the next call: copy it to keep it.
 
 const OK = 0, ERR = 1, NEED_KEY = 2;
 
@@ -78,7 +79,7 @@ export class ScxDecoder {
     return { status: "ok", width, height, channels: x.scx_dec_channels(this.d), rgba };
   }
 
-  /** Forget the previous frame (e.g. after a reconnect). */
+  /** Forget the previous frame: after a reconnect, or when a frame was lost. */
   reset() { this.x.scx_dec_reset(this.d); }
 
   free() {
@@ -106,6 +107,7 @@ function sequenceIndex(bytes) {
     parts.push(b.subarray(pos, pos + len));
     pos += len;
   }
+  if (pos !== b.length) throw new Error("trailing bytes after sequence");
   return { grouped, length, every, height, parts };
 }
 
@@ -265,23 +267,25 @@ export function defineScxImg(tag = "scx-img") {
 }
 
 /** Make an image file smaller for the web. Browser only. Never returns a bigger file.
- *  PNG: lossless WebP (same pixels). JPEG: the browser's lossy WebP at `quality`, kept only if
- *  smaller (Safari can't encode WebP: the JPEG stays). SVG and anything else: returned as is.
+ *  PNG: lossless WebP (same pixels); a PNG with transparency is returned as is. JPEG: the
+ *  browser's lossy WebP at `quality`, kept only if smaller (Safari can't encode WebP: the JPEG
+ *  stays). SVG and anything else: returned as is.
  *  Returns { blob, type, before, after }. */
 export async function optimize(file, { quality = 0.85, level = 1 } = {}) {
   const keep = { blob: file, type: file.type, before: file.size, after: file.size };
   if (file.type !== "image/png" && file.type !== "image/jpeg") return keep;
-  // ponytail: pixels come through a 2D canvas, which stores premultiplied alpha, so colors of
-  // semi-transparent PNG pixels may round by one step; opaque images stay exact. A PNG decoder
-  // in the wasm would make alpha exact too.
+  // ponytail: pixels come through a 2D canvas, which stores premultiplied alpha and so changes the
+  // colors of transparent pixels. Only opaque PNGs are exact; the others stay PNG. A PNG decoder in
+  // the wasm would let them shrink too.
   const bmp = await createImageBitmap(file, { premultiplyAlpha: "none", colorSpaceConversion: "none" });
   const c = canvas(bmp.width, bmp.height), ctx = c.getContext("2d");
   ctx.drawImage(bmp, 0, 0);
   bmp.close();
   let blob;
   if (file.type === "image/png") {
-    const [, enc] = await tools();
     const { data } = ctx.getImageData(0, 0, c.width, c.height);
+    for (let i = 3; i < data.length; i += 4) if (data[i] !== 255) return keep;
+    const [, enc] = await tools();
     blob = new Blob([enc.webp(data, c.width, c.height, 4, level)], { type: "image/webp" });
   } else {
     blob = await toBlob(c, "image/webp", quality);

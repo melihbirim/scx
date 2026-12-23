@@ -147,3 +147,24 @@ def test_save_scxwebp():
     back = Image.open(buf)
     assert back.format == "WEBP"
     assert np.array_equal(np.asarray(back.convert("RGB")), np.asarray(im))
+
+
+@pytest.mark.parametrize("fmt", ["SCX", "SCXQ", "SCXWEBP"])
+@pytest.mark.parametrize("mode, color", [("RGB", (40, 40, 40)), ("L", 40), ("1", 0)])
+def test_transparent_color_of_a_png_is_kept(fmt, mode, color):
+    b = io.BytesIO()
+    Image.fromarray(shot()[:, :, :3], "RGB").convert(mode).save(b, "PNG", transparency=color)
+    im = Image.open(b)
+    assert "transparency" in im.info
+    want = np.asarray(im.convert("RGBA"))
+    assert want[:, :, 3].min() == 0
+    assert np.array_equal(np.asarray(roundtrip(im, fmt)[1].convert("RGBA")), want)
+
+
+def test_16_bit_gray_with_a_transparent_color_is_refused():
+    b = io.BytesIO()
+    Image.fromarray(np.arange(64, dtype=np.uint16).reshape(8, 8) * 1000).save(b, "PNG", transparency=1000)
+    im = Image.open(b)
+    assert im.mode == "I;16" and "transparency" in im.info
+    with pytest.raises(OSError):
+        im.save(io.BytesIO(), "SCX")

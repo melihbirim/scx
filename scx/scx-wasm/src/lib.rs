@@ -73,28 +73,22 @@ pub unsafe extern "C" fn scx_dec_reset(d: *mut Decoder) {
 impl Decoder {
     fn frame(&mut self, data: &[u8]) -> Result<i32, String> {
         self.block = Vec::new();
+        // taken, not borrowed: a frame refused for any reason breaks the chain, and nothing after
+        // it decodes until the next key frame
+        let (prev, ctx) = (self.prev.take(), self.ctx.take());
         let (w, h, c) = scx_core::info(data)?;
         if w * h > self.max_pixels {
             return Err(format!("frame {w}x{h} is over the decoder's limit"));
         }
         let reference = if needs_reference(data) {
-            match &self.prev {
+            match &prev {
                 Some(p) if self.dims == (w, h, c) => Some(&p[..]),
                 _ => return Ok(NEED_KEY),
             }
         } else {
             None
         };
-        let r = decode_frame_ctx(data, reference, self.ctx.as_ref(), 1);
-        let (img, ctx) = match r {
-            Ok(v) => v,
-            Err(e) => {
-                // a broken chain: nothing after it decodes until the next key frame
-                self.prev = None;
-                self.ctx = None;
-                return Err(e);
-            }
-        };
+        let (img, ctx) = decode_frame_ctx(data, reference, ctx.as_ref(), 1)?;
         self.dims = (w, h, c);
         to_rgba(&img.data, c, &mut self.rgba);
         self.prev = Some(img.data);

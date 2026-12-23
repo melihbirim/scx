@@ -43,14 +43,50 @@ fn peak_of<T>(f: impl FnOnce() -> T) -> (T, usize) {
     (r, PEAK.load(Relaxed) - base)
 }
 use std::time::Instant;
-use std::{env, fs, path::Path, process};
+use std::{env, fs, path::{Path, PathBuf}, process};
 
-/// Load an 8-bit PNG as (pixels, width, height, channels 1..4).
+/// The PNGs of a folder in step order (step_10 after step_2), as `scx pack` sorts them.
+fn png_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files = vec![];
+    for e in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let e = e.map_err(|e| e.to_string())?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.to_ascii_lowercase().ends_with(".png") && !name.starts_with('.') {
+            files.push((step_order(&name), e.path()));
+        }
+    }
+    if files.is_empty() {
+        return Err(format!("no PNG files in {}", dir.display()));
+    }
+    files.sort();
+    Ok(files.into_iter().map(|(_, p)| p).collect())
+}
+
+/// Sort key: numbers in the name count as numbers (any length: compared by digits, then value).
+fn step_order(name: &str) -> (Vec<(String, usize, String)>, String) {
+    let (mut key, mut rest) = (vec![], name);
+    while !rest.is_empty() {
+        let (text, tail) = rest.split_at(rest.find(|c: char| c.is_ascii_digit()).unwrap_or(rest.len()));
+        let (digits, tail) = tail.split_at(tail.find(|c: char| !c.is_ascii_digit()).unwrap_or(tail.len()));
+        let n = digits.trim_start_matches('0');
+        key.push((text.to_string(), n.len(), n.to_string()));
+        rest = tail;
+    }
+    (key, name.to_string())
+}
+
+/// Load an 8-bit PNG as (pixels, width, height, channels 1..4). Refuses one that would lose something.
 fn load_png(p: &Path) -> Result<(Vec<u8>, usize, usize, usize), String> {
     let f = std::fs::File::open(p).map_err(|e| e.to_string())?;
     let mut d = png::Decoder::new(std::io::BufReader::new(f));
-    d.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    d.set_transformations(png::Transformations::EXPAND);
     let mut r = d.read_info().map_err(|e| e.to_string())?;
+    if r.info().bit_depth == png::BitDepth::Sixteen {
+        return Err(format!("{}: 16 bits per channel, only 8 can be kept", p.display()));
+    }
+    if r.info().animation_control.is_some_and(|a| a.num_frames > 1) {
+        return Err(format!("{}: animated PNG", p.display()));
+    }
     let mut buf = vec![0; r.output_buffer_size()];
     let info = r.next_frame(&mut buf).map_err(|e| e.to_string())?;
     let px = &buf[..info.buffer_size()];
@@ -87,17 +123,19 @@ fn main() {
     let opt = Options { depth: arg_val(&args, "-d", base.depth), photo: !args.iter().any(|a| a == "--nophoto"), novel_pct: arg_val(&args, "--novel", base.novel_pct as u32) as usize, col_pct: arg_val(&args, "--col", base.col_pct as u32) as usize, good_len: arg_val(&args, "--good", base.good_len as u32) as usize, threads: arg_val(&args, "-t", 1) as usize, band_log2: arg_val(&args, "--band", base.band_log2 as u32) as u8, link_step: arg_val(&args, "--step", base.link_step as u32) as usize, ..base };
     let res = match args[1].as_str() {
         "enc" => (|| {
+            let to = args.get(3).ok_or("usage: scx enc IN.png OUT.scx")?;
             let (px, w, h, ch) = load_png(Path::new(&args[2]))?;
             let (out, _) = encode_pixels(&px, w, h, ch, &opt);
-            fs::write(&args[3], out).map_err(|e| e.to_string())
+            fs::write(to, out).map_err(|e| e.to_string())
         })(),
         "dec" => (|| {
+            let to = args.get(3).ok_or("usage: scx dec IN.scx OUT.png")?;
             let data = fs::read(&args[2]).map_err(|e| e.to_string())?;
             let img = decode_threads(&data, opt.threads)?;
-            save_png(Path::new(&args[3]), &img.data, img.width, img.height, img.channels)
+            save_png(Path::new(to), &img.data, img.width, img.height, img.channels)
         })(),
         "bench" => bench(Path::new(&args[2]), arg_val(&args, "-r", 3), &opt),
-        "seq" => seq_bench(Path::new(&args[2]), arg_val(&args, "-k", 60) as usize, arg_val(&args, "-g", 0) as usize, &opt, args.iter().position(|a| a == "-o").map(|i| args[i + 1].clone())),
+        "seq" => seq_bench(Path::new(&args[2]), arg_val(&args, "-k", 60) as usize, arg_val(&args, "-g", 0) as usize, &opt, &args),
         "webp" => webp_bench(Path::new(&args[2]), arg_val(&args, "-r", 1), &args),
         "webpanim" => webp_anim(Path::new(&args[2]), &args),
         "towebp" => (|| {
@@ -123,11 +161,14 @@ fn main() {
     }
 }
 
-/// Code a directory of same-size PNG frames (sorted by name) as one sequence, in groups of `group`
+/// Code a directory of same-size PNG frames (in step order) as one sequence, in groups of `group`
 /// frames when that is not 0; verify every frame.
-fn seq_bench(dir: &Path, key: usize, group: usize, opt: &Options, out: Option<String>) -> Result<(), String> {
-    let mut files: Vec<_> = fs::read_dir(dir).map_err(|e| e.to_string())?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "png")).collect();
-    files.sort();
+fn seq_bench(dir: &Path, key: usize, group: usize, opt: &Options, args: &[String]) -> Result<(), String> {
+    let out = match args.iter().position(|a| a == "-o") {
+        Some(i) => Some(args.get(i + 1).ok_or("-o needs a file name")?),
+        None => None,
+    };
+    let files = png_files(dir)?;
     let frames: Vec<(Vec<u8>, usize, usize, usize)> = files.iter().map(|f| load_png(f)).collect::<Result<_, _>>()?;
     let (w, h, ch) = (frames[0].1, frames[0].2, frames[0].3);
     if frames.iter().any(|f| (f.1, f.2, f.3) != (w, h, ch)) {
@@ -158,20 +199,19 @@ fn seq_bench(dir: &Path, key: usize, group: usize, opt: &Options, out: Option<St
     }
     let (n, mpx) = (refs.len() as f64, (w * h * refs.len()) as f64 / 1e6);
     println!("{:24} {} frames {w}x{h}  {:8.1} KB/frame  enc {:6.1} Mpx/s  dec {:6.1} Mpx/s  random frame {:5.1} ms  (all bit-exact)",
-        dir.file_name().unwrap().to_string_lossy(), refs.len(), data.len() as f64 / n / 1024.0, mpx / te, mpx / td, tr * 1e3);
+        dir.display().to_string(), refs.len(), data.len() as f64 / n / 1000.0, mpx / te, mpx / td, tr * 1e3);
     if let Some(o) = out {
         fs::write(o, &data).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
-/// Code a directory of same-size PNG frames (sorted by name) as one animated lossless WebP;
+/// Code a directory of same-size PNG frames (in step order) as one animated lossless WebP;
 /// verify every frame with the image-webp decoder. Frames are read one at a time.
 fn webp_anim(dir: &Path, args: &[String]) -> Result<(), String> {
-    let mut files: Vec<_> = fs::read_dir(dir).map_err(|e| e.to_string())?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "png")).collect();
-    files.sort();
+    let files = png_files(dir)?;
     let (level, ms) = (arg_val(args, "-l", 1), arg_val(args, "--ms", 1000));
-    if level > 4 || ms == 0 || files.is_empty() {
+    if level > 4 || ms == 0 {
         return Err("usage: scx webpanim DIR [-l 0-4] [-t threads] [--ms frame-ms] [-o OUT.webp] (DIR holds the PNG frames)".into());
     }
     let o = scx_webp::Options { threads: arg_val(args, "-t", 1).max(1) as usize, ..scx_webp::Options::level(level) };
@@ -224,7 +264,7 @@ fn webp_anim(dir: &Path, args: &[String]) -> Result<(), String> {
     }
     let (n, mpx) = (files.len() as f64, (w * h * files.len()) as f64 / 1e6);
     println!("{:24} {} frames ({stored} stored) {w}x{h}  {:8.2} KB/frame  enc {:6.1} Mpx/s {:6.1} ms/frame  dec {:6.1} Mpx/s  (all bit-exact)",
-        dir.file_name().unwrap().to_string_lossy(), files.len(), data.len() as f64 / n / 1024.0, mpx / te, te / n * 1e3, mpx / td);
+        dir.display().to_string(), files.len(), data.len() as f64 / n / 1000.0, mpx / te, te / n * 1e3, mpx / td);
     if let Some(i) = args.iter().position(|a| a == "-o") {
         fs::write(args.get(i + 1).ok_or("-o needs a file name")?, &data).map_err(|e| e.to_string())?;
     }
@@ -232,9 +272,10 @@ fn webp_anim(dir: &Path, args: &[String]) -> Result<(), String> {
 }
 
 fn bench(dir: &Path, reps: u32, opt: &Options) -> Result<(), String> {
-    let mut files: Vec<_> = fs::read_dir(dir).map_err(|e| e.to_string())?.filter_map(|e| e.ok()).map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "png")).collect();
-    files.sort();
+    if reps == 0 {
+        return Err("-r must be at least 1".into());
+    }
+    let files = png_files(dir)?;
     let mut per: std::collections::BTreeMap<String, (f64, f64, f64, f64)> = Default::default();
     let (mut tpx, mut tbytes, mut tenc, mut tdec) = (0f64, 0f64, 0f64, 0f64);
     let (mut mem_e, mut mem_d) = (0f64, 0f64);
@@ -343,13 +384,17 @@ fn webp_bench(dir: &Path, reps: u32, args: &[String]) -> Result<(), String> {
         bands: d.bands && !args.iter().any(|a| a == "--nobands"),
         color_tx: !args.iter().any(|a| a == "--noct"),
     };
-    let out = args.iter().position(|a| a == "-o").map(|i| std::path::PathBuf::from(&args[i + 1]));
+    let out = match args.iter().position(|a| a == "-o") {
+        Some(i) => Some(PathBuf::from(args.get(i + 1).ok_or("-o needs a folder name")?)),
+        None => None,
+    };
     if let Some(o) = &out {
         fs::create_dir_all(o).map_err(|e| e.to_string())?;
     }
-    let mut files: Vec<_> = fs::read_dir(dir).map_err(|e| e.to_string())?.filter_map(|e| e.ok()).map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "png")).collect();
-    files.sort();
+    if reps == 0 {
+        return Err("-r must be at least 1".into());
+    }
+    let files = png_files(dir)?;
     let mut per: std::collections::BTreeMap<String, (f64, f64, f64)> = Default::default();
     let (mut tpx, mut tbits, mut tenc) = (0f64, 0f64, 0f64);
     for f in &files {

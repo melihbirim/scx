@@ -12,8 +12,8 @@ The .json lists every PNG in step order: {"images": [{"name": "step_1.png", "fil
 "frame": 0}, ...]}.
 
 Every written file is read back and each frame compared with its PNG's pixels before the file gets
-its name. PNGs are never changed or deleted. Pixels and file names are kept; other PNG data (colour
-profile, text, time) is not.
+its name. A run that is already packed is compared the same way. PNGs are never changed or deleted.
+Pixels and file names are kept; other PNG data (colour profile, text, time) is not.
 """
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ def _load(path: Path) -> np.ndarray:
         with Image.open(path, formats=("PNG",)) as im:
             if getattr(im, "n_frames", 1) > 1:
                 raise ScxError("animated PNG")
-            return _pixels(im.convert("RGBA") if "transparency" in im.info else im)
+            return _pixels(im)
     except (OSError, SyntaxError, ValueError, ScxError) as e:
         raise ScxError(f"{path.name}: {e}") from None
 
@@ -70,24 +70,76 @@ def _digest(a: np.ndarray) -> bytes:
     return hashlib.sha256(np.ascontiguousarray(a)).digest()
 
 
-def _is_packed(files: list[Path], out: Path, meta: Path) -> bool:
-    """False: nothing there. True: out holds these files. Anything else there is an error."""
+def _load_all(files: list[Path], pool: ThreadPoolExecutor, n: int) -> Iterator[np.ndarray]:
+    for i in range(0, len(files), n):  # a few at a time: a long run does not fit in memory
+        yield from pool.map(_load, files[i:i + n])
+
+
+def _is_packed(files: list[Path], out: Path, meta: Path, threads: int) -> bool:
+    """False: nothing there. True: out holds these files, pixel for pixel. Anything else there is an error."""
     if not out.exists() and not meta.exists():
         return False
+    readers: dict = {}
     try:
         images = json.loads(meta.read_text(encoding="utf-8"))["images"]
-        if [m["name"] for m in images] == [f.name for f in files] and all(out.with_name(m["file"]).exists() for m in images):
-            return True
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    raise ScxError(f"{out} is already there and does not match this folder (-f replaces it)")
+        if [m["name"] for m in images] != [f.name for f in files]:
+            raise ScxError("the folder has other PNGs")
+        with ThreadPoolExecutor(threads) as pool:
+            for m, a in zip(images, _load_all(files, pool, threads)):
+                if m["file"] not in readers:
+                    readers[m["file"]] = SequenceReader(out.with_name(m["file"]), threads=threads, max_pixels=None)
+                if not np.array_equal(readers[m["file"]][m["frame"]], a):
+                    raise ScxError(f"{m['name']} has other pixels")
+        return True
+    except (OSError, ValueError, KeyError, TypeError, IndexError, ScxError) as e:
+        raise ScxError(f"{out} is already there and does not match this folder: {e} (-f replaces it)") from None
+    finally:
+        for r in readers.values():
+            r.close()
+
+
+def _owner(path: Path) -> Optional[Path]:
+    """The .json that lists path: its own, or that of the run it is a part of."""
+    own = path.with_name(path.name + ".json")
+    if own.exists():
+        return own
+    part = re.fullmatch(r"(.+)\.part[0-9]+\.scxq", path.name)
+    if part:
+        first = path.with_name(part[1] + ".scxq.json")
+        try:
+            if any(m["file"] == path.name for m in json.loads(first.read_text(encoding="utf-8"))["images"]):
+                return first
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    return None
+
+
+def _publish(paths: list[Path], tmp) -> None:
+    """Give every finished file its name, or none: on an error the files that were there come back."""
+    old = lambda p: p.with_name(f".{p.name}.old")
+    moved, placed = [], []
+    try:
+        for p in paths:
+            if p.exists():
+                os.replace(p, old(p))
+                moved.append(p)
+            os.replace(tmp(p), p)
+            placed.append(p)
+    except BaseException:
+        for p in placed:
+            p.unlink()
+        for p in moved:
+            os.replace(old(p), p)
+        raise
+    for p in moved:
+        old(p).unlink()
 
 
 def pack_run(files: list[Path], out: Path, threads: int = 1, force: bool = False) -> Optional[list[Path]]:
     """Pack PNGs, in the order given, into out. Returns the files written, or None if out already
     holds them. Raises ScxError and leaves nothing behind when a PNG cannot be kept exactly."""
     meta = out.with_name(out.name + ".json")
-    if not force and _is_packed(files, out, meta):
+    if not force and _is_packed(files, out, meta, threads):
         return None
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = lambda p: p.with_name(f".{p.name}.tmp")
@@ -95,15 +147,14 @@ def pack_run(files: list[Path], out: Path, threads: int = 1, force: bool = False
     index = []
     try:
         with ThreadPoolExecutor(threads) as pool:
-            for i in range(0, len(files), threads):  # a few at a time: a long run does not fit in memory
-                for f, a in zip(files[i:i + threads], pool.map(_load, files[i:i + threads])):
-                    if a.shape not in parts:
-                        path = out if not parts else out.with_name(f"{out.name[:-5]}.part{len(parts) + 1}.scxq")
-                        parts[a.shape] = SequenceWriter(tmp(path), group=GROUP, threads=threads), path, []
-                    writer, path, digests = parts[a.shape]
-                    writer.add(a)
-                    index.append({"name": f.name, "file": path.name, "frame": len(digests)})
-                    digests.append(_digest(a))
+            for f, a in zip(files, _load_all(files, pool, threads)):
+                if a.shape not in parts:
+                    path = out if not parts else out.with_name(f"{out.name[:-5]}.part{len(parts) + 1}.scxq")
+                    parts[a.shape] = SequenceWriter(tmp(path), group=GROUP, threads=threads), path, []
+                writer, path, digests = parts[a.shape]
+                writer.add(a)
+                index.append({"name": f.name, "file": path.name, "frame": len(digests)})
+                digests.append(_digest(a))
         for writer, path, digests in parts.values():
             writer.finish()
             with SequenceReader(tmp(path), threads=threads, max_pixels=None) as r:
@@ -112,10 +163,13 @@ def pack_run(files: list[Path], out: Path, threads: int = 1, force: bool = False
         tmp(meta).write_text(json.dumps({"images": index}, indent=0), encoding="utf-8")
         written = [path for _, path, _ in parts.values()] + [meta]
         for path in written:
-            if path.exists() and not force:  # e.g. a.part2.scxq, packed from a folder of that name
+            if path != meta and _owner(path) not in (None, meta):  # runs a (with two sizes) and a.part2
+                raise ScxError(f"{path} belongs to another run ({_owner(path).name}): rename this folder")
+            if path.is_dir():
+                raise ScxError(f"{path} is a folder")
+            if path.exists() and not force:
                 raise ScxError(f"{path} is already there (-f replaces it)")
-        for path in written:
-            os.replace(tmp(path), path)
+        _publish(written, tmp)
         return written
     finally:
         for writer, path, _ in parts.values():

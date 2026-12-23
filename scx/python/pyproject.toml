@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "scx-codec"
-version = "0.3.1"
+version = "0.3.2"
 description = "Fast lossless screenshot codec (SCX) and fast lossless WebP encoder"
 readme = "README.md"
 license = { text = "BSD-3-Clause" }

@@ -214,3 +214,10 @@ def test_encode_webp_is_standard_lossless_webp():
         scx.encode_webp(ui, level=5)
     with pytest.raises(ValueError):
         scx.encode_webp(np.zeros((2, 16385), np.uint8))
+
+
+def test_one_row_with_any_stride():
+    row = np.arange(24, dtype=np.uint8).reshape(1, 8, 3)
+    for stride in (0, 7, -24):
+        a = np.lib.stride_tricks.as_strided(row, row.shape, (stride, 3, 1))
+        assert np.array_equal(scx.decode(scx.encode(a)), row)

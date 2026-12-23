@@ -139,6 +139,56 @@ def test_failed_check_writes_nothing(tmp_path, monkeypatch, capsys):
     assert "same pixels" in capsys.readouterr().err and tree(tmp_path) == before
 
 
+def test_already_packed_means_the_same_pixels(tmp_path, capsys):
+    write_run(tmp_path / "r", [shot(t) for t in range(3)])
+    assert pack.main(["pack", str(tmp_path / "r")]) == 0
+    out, png = tmp_path / "r.scxq", tmp_path / "r/step_2_20250722@1641.png"
+    data, old = out.read_bytes(), png.read_bytes()
+    Image.fromarray(shot(7)).save(png)  # same name, other pixels
+    assert pack.main(["pack", str(tmp_path / "r")]) == 1 and "step_2_" in capsys.readouterr().err
+    png.write_bytes(old)
+    for broken in (b"", data[:-9], data[:-9] + bytes(9)):
+        out.write_bytes(broken)
+        assert pack.main(["pack", str(tmp_path / "r")]) == 1, len(broken)
+        assert out.read_bytes() == broken
+    out.write_bytes(data)
+    assert pack.main(["pack", str(tmp_path / "r")]) == 0
+
+
+def test_force_never_takes_a_file_of_another_run(tmp_path, capsys):
+    write_run(tmp_path / "runs/a", [shot(0), shot(1, 90, 60)])  # writes a.scxq and a.part2.scxq
+    write_run(tmp_path / "runs/a.part2", [shot(5)])
+    a, other = tmp_path / "runs/a", tmp_path / "runs/a.part2"
+    assert pack.main(["pack", str(tmp_path / "runs"), "-f"]) == 1 and "FAILED  runs/a.part2" in capsys.readouterr().err.replace(os.sep, "/")
+    assert np.array_equal(list(read_run(tmp_path / "runs/a.scxq").values())[1], shot(1, 90, 60))
+    # the other order, one run at a time
+    for p in (tmp_path / "runs").glob("a*.scxq*"):
+        p.unlink()
+    assert pack.main(["pack", str(other), "-f"]) == 0
+    assert pack.main(["pack", str(a), "-f"]) == 1
+    assert np.array_equal(list(read_run(tmp_path / "runs/a.part2.scxq").values())[0], shot(5))
+    assert not (tmp_path / "runs/a.scxq").exists()
+
+
+def test_failed_publication_changes_nothing(tmp_path, monkeypatch):
+    write_run(tmp_path / "r", [shot(0), shot(1, 90, 60)])
+    (tmp_path / "r.scxq.json").mkdir()  # the .json cannot be written
+    before = tree(tmp_path)
+    assert pack.main(["pack", str(tmp_path / "r"), "-f"]) == 1 and tree(tmp_path) == before
+    (tmp_path / "r.scxq.json").rmdir()
+    assert pack.main(["pack", str(tmp_path / "r")]) == 0
+    Image.fromarray(shot(4)).save(tmp_path / "r/step_1_20250722@1641.png")
+    before, real = tree(tmp_path), os.replace
+
+    def replace(a, b):  # the new .json cannot take its name; the old one can come back
+        if str(b).endswith("r.scxq.json") and not str(a).endswith(".old"):
+            raise OSError("disk full")
+        real(a, b)
+
+    monkeypatch.setattr(pack.os, "replace", replace)
+    assert pack.main(["pack", str(tmp_path / "r"), "-f"]) == 1 and tree(tmp_path) == before
+
+
 def test_nothing_to_pack(tmp_path):
     assert pack.main(["pack", str(tmp_path)]) == 1
     assert pack.main(["pack", str(tmp_path / "missing")]) == 1

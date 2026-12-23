@@ -10,8 +10,10 @@ pip install scx-codec   # Linux x86_64/aarch64, macOS arm64/x86_64, Windows x64
 **Alpha.** The format may change. A 0.x file may not decode with the next release. Keep
 originals until 1.0.
 
-**Use 0.3.1 or later.** Older versions can write an `.scx` or `.scxq` file that nothing can decode, without an
-error: about 1 in 1,000 desktop screenshots. Good files written by them still read fine.
+**Use 0.3.2 or later.** Versions before 0.3.1 can write an `.scx` or `.scxq` file that nothing can decode,
+without an error: about 1 in 1,000 desktop screenshots. Good files written by them still read fine.
+`scx pack` before 0.3.2 says "already packed" even when a PNG has changed since. Run it again before you
+delete any PNGs.
 
 ## Images
 
@@ -60,6 +62,9 @@ One file per folder of PNGs, in step order (`step_10` after `step_2`). Every fra
 compared with its PNG before the file is written in place. PNGs are never changed or deleted. A PNG
 it can't keep exactly (16-bit, animated, broken) fails that run and leaves nothing behind.
 
+Run it again any time: a packed run is compared with its PNGs, frame by frame, and skipped if every
+pixel matches. If not, that run fails until you pass `-f`, which replaces the file.
+
 The `.json` maps names to frames:
 
 ```python
@@ -100,13 +105,14 @@ im.save("out.webp", format="SCXWEBP")             # fast lossless WebP
 first.save("run.scxq", save_all=True, append_images=rest, key_interval=60)
 ```
 
-P and 1 images are stored as RGB(A) or L, same pixels. 16-bit, float and CMYK are refused.
+P and 1 images are stored as RGB(A) or L, same pixels. A PNG with one transparent color is stored as RGBA. 16-bit, float and CMYK are refused.
 
 ## Notes
 
 - `level` 0 (fastest) to 9 (smallest), default 5. `threads` does not change the output.
 - Decode refuses images over `max_pixels` (default 2^28).
-- `ValueError` for bad arguments. `scx.ScxError` for corrupt data. Everything is checksummed.
+- `ValueError` for bad arguments. `scx.ScxError` for corrupt data. Pixels are checksummed. The
+  frame count and group size in a `.scxq` file are not.
 - Native calls release the GIL.
 
 ## Build

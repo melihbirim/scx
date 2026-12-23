@@ -40,7 +40,7 @@ Test of the decoder alone: `python test/make_ref.py DIR && node test/wasm_test.m
 
 `static/encode.html` (served at `/encode.html`, or by any static server from `static/`): drop,
 paste or choose a screenshot and get a lossless WebP (levels 0-4) and an SCX file, made in the
-page. Browsers cannot make lossless WebP themselves (`canvas.toBlob("image/webp")` is lossy).
+page. The file is the same in every browser (`canvas.toBlob("image/webp")` is lossy by default).
 
 ```js
 import { ScxEncoder } from "./scx.js";

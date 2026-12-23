@@ -28,7 +28,7 @@ from typing import Iterator, Optional, Union
 import numpy as np
 
 __all__ = ["encode", "decode", "info", "encode_webp", "SequenceWriter", "SequenceReader", "StreamEncoder", "ScxError"]
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 
 _OK, _ERR_ARG, _ERR_CORRUPT, _ERR_INTERNAL, _END = 0, 1, 2, 3, 4
 
@@ -108,7 +108,7 @@ def _pixels(img) -> tuple[np.ndarray, int, int, int, int]:
         raise ValueError("width and height must be 1..65535")
     if a.strides[2] != 1 or a.strides[1] != ch or a.strides[0] < ch * w:
         a = np.ascontiguousarray(a)
-    return a, w, h, ch, a.strides[0]
+    return a, w, h, ch, a.strides[0] if h > 1 else ch * w  # NumPy lets a single row have any stride
 
 
 def _ptr(a: np.ndarray):

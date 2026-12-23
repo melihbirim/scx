@@ -22,4 +22,15 @@ ok(threw, "size mismatch rejected");
 const svg = new Blob(["<svg xmlns='http://www.w3.org/2000/svg'/>"], { type: "image/svg+xml" });
 const o = await optimize(svg);
 ok(o.blob === svg && o.before === o.after, "optimize keeps svg as is");
+// optimize reads pixels through a canvas, which is exact only for opaque ones (browser parts replaced here)
+let pixels = px;
+globalThis.createImageBitmap = async () => ({ width: w, height: h, close() {} });
+globalThis.OffscreenCanvas = class { width = w; height = h; getContext() { return { drawImage() {}, getImageData: () => ({ data: pixels }) }; } };
+const png = new Blob([new Uint8Array(1 << 20)], { type: "image/png" });
+ok((await optimize(png)).type === "image/webp", "optimize makes an opaque png a webp");
+for (const alpha of [0, 1, 254]) {
+  pixels = px.slice();
+  pixels[4 * 777 + 3] = alpha;
+  ok((await optimize(png)).blob === png, "optimize keeps a png with transparency as is");
+}
 console.log("scx-codec: webp L0-L4, scx round trip and optimize passthrough ok");

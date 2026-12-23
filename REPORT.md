@@ -17,7 +17,7 @@ outputs: `corpus2/`, `bench.py`.
 | Animated WebP, libwebp `minimize_size` | 59.1 | | 286 of 361 |
 | AV1 lossless, slowest preset | | 12.7 | |
 | One lossless WebP per screenshot | 283 | 22.4 | |
-| The original PNGs | 405 | 65.4 | |
+| The original PNGs | 405 | 82.0 | |
 
 - As files: 3.54 GB of PNG to 405 MB, 8.7x smaller, action logs included.
   The runs vary a lot: 1.3x to 60.6x, median 7.9x.
@@ -30,14 +30,14 @@ outputs: `corpus2/`, `bench.py`.
 
 ## Single screenshots
 
-| Bits per pixel | 28 web pages | 8 desktops with photo wallpaper | OSWorld, every 8th |
-|---|---|---|---|
-| SCX | 0.502 | 3.90 | 1.11 |
-| WebP lossless (libwebp default) | 0.515 | 3.54 | 1.09 |
-| SCX against WebP | 2% smaller | 10% larger | 2% larger |
+| Bits per pixel | 28 web pages | 8 desktops with photo wallpaper | OSWorld, every 8th | GUI-360 (Excel) |
+|---|---|---|---|---|
+| SCX | 0.502 | 3.90 | 1.147 | 0.272 |
+| WebP lossless (libwebp default) | 0.515 | 3.54 | 1.123 | 0.233 |
+| SCX against WebP | 2% smaller | 10% larger | 2% larger | 17% larger |
 
-Encode speed on 60 OSWorld screenshots, one thread, Apple M2 Pro: SCX 37 Mpx/s, libwebp
-3.0 Mpx/s: 12x.
+Encode speed, one thread, Apple M2 Pro: 12x libwebp on 60 OSWorld screenshots (37 against 3.0 Mpx/s),
+6x on 31 GUI-360 screenshots (143 against 25).
 
 ## The WebP encoder (`scx-webp`)
 
@@ -46,9 +46,17 @@ Encode speed on 60 OSWorld screenshots, one thread, Apple M2 Pro: SCX 37 Mpx/s, 
 | | Bits per pixel | Encode Mpx/s |
 |---|---|---|
 | libwebp default (z6) | 0.529 | 11.3 |
-| **scx-webp level 1** | **0.528** | **36** |
+| **scx-webp level 1** | **0.523** | **35** |
 | libwebp z9 | 0.511 | 0.7 |
-| **scx-webp level 4** | **0.509** | **1.1** |
+| **scx-webp level 4** | **0.507** | **1.5** |
+
+Level 1 against libwebp's default depends on the content. One thread, the last two on an Apple M2 Pro:
+
+| | Size | Encode speed |
+|---|---|---|
+| The 90 screenshots above | 1% smaller | 3x |
+| OSWorld, every 8th (speed on 13) | 5% smaller, 1.070 bits per pixel | 12x |
+| GUI-360 (speed on 31) | 9% larger, 0.254 bits per pixel | 2x |
 
 ## Recording a browser session
 

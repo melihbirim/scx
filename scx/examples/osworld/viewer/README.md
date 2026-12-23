@@ -15,4 +15,4 @@ Pick a run and step through its screenshots and actions. Nothing to install.
 
 The runs come from [m1im/osworld-verified-scx](https://huggingface.co/datasets/m1im/osworld-verified-scx),
 one lossless `.scxq` file each, decoded in the page by
-[scx-codec](https://www.npmjs.com/package/scx-codec) 0.3.0 (`scx.js` and `scx_wasm.wasm`, BSD-3-Clause).
+[scx-codec](https://www.npmjs.com/package/scx-codec) 0.3.2 (`scx.js` and `scx_wasm.wasm`, BSD-3-Clause).

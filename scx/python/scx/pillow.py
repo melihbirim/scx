@@ -124,11 +124,13 @@ def _accept_scxq(prefix: bytes) -> bool:
 
 def _pixels(im: Image.Image) -> np.ndarray:
     """The image as a uint8 array SCX can hold, with the same pixel values."""
+    if "transparency" in im.info and im.mode in ("1", "L", "P", "RGB"):  # one see-through colour or palette entry
+        im = im.convert("RGBA")
     mode = im.mode
     if mode == "1":
         im = im.convert("L")
     elif mode == "P":
-        im = im.convert("RGBA" if "transparency" in im.info else "RGB")
+        im = im.convert("RGB")
     elif mode == "PA":
         im = im.convert("RGBA")
     elif mode not in ("L", "LA", "RGB", "RGBA"):

@@ -6,16 +6,16 @@ Lossless screenshot codec. Fast WebP encoder. Rust. BSD-3-Clause.
 
 | | Gain |
 |---|---|
-| Encode | ~12x faster than WebP lossless. About the same size. |
+| Encode | 6–12x faster than WebP lossless. |
 | Sequences | Stored runs: 6x smaller than one WebP per screenshot, 22% smaller than animated WebP. |
-| WebP | Standard files. Smaller and ~3x faster than libwebp. |
-| Browser | Lossless WebP from a canvas. Browsers can't. |
+| WebP | Standard files, 2–12x faster than libwebp. 5% smaller to 9% larger, by content. |
+| Browser | Lossless WebP from a canvas. The same file in every browser. |
 
-Single images are about WebP's size: 2% smaller on web pages, 2–10% larger on desktop
+Single images are close to WebP's size: 2% smaller on web pages, 2–17% larger on desktop
 screenshots. The gain is speed.
 Browsers don't read SCX. Serve WebP for viewing.
 
-Bit-exact. Checksummed. Fuzzed. Numbers: [`REPORT.md`](REPORT.md).
+Bit-exact. Pixels are checksummed. Fuzzed. Numbers: [`REPORT.md`](REPORT.md).
 
 ## Best for
 
@@ -36,7 +36,7 @@ Pixel-exact screens that change a lot, encoded fast.
 
 Not the best choice for:
 
-- **Single screenshots.** About WebP's size. The gain is encode speed.
+- **Single screenshots.** Often a little larger than WebP. The gain is encode speed.
 - **Photos and video.** Lossy codecs are far smaller.
 
 ## Where to use
@@ -48,7 +48,7 @@ Anything that takes screenshots all the time.
   - `scx pack runs/` makes one file per run, in step order, and checks every frame. 361
     [OSWorld runs](https://huggingface.co/datasets/m1im/osworld-verified-scx): 3.54 GB of PNG to
     405 MB. [Step through them](https://huggingface.co/spaces/m1im/osworld-agent-runs).
-    From Python: `SequenceWriter(group=60)`. Both need 0.3.0.
+    From Python: `SequenceWriter(group=60)`.
   - Against `zstd -19 --long=30` on raw frames: 14% smaller in total, thanks to runs with photos.
     Without photos they are even. SCX encodes about 8x faster.
   - Needs memory: the pixels of 60 frames, 373 MB at 1080p. While writing 1.2x that, up to 2.7x
@@ -101,8 +101,10 @@ pip install scx-codec            # Python 3
 pip install "scx-codec[pillow]"  # Pillow plugin
 ```
 
-**Use 0.3.1 or later.** Older versions can write an `.scx` or `.scxq` file that nothing can decode, without an
-error: about 1 in 1,000 desktop screenshots. Good files written by them still read fine.
+**Use 0.3.2 or later.** Versions before 0.3.1 can write an `.scx` or `.scxq` file that nothing can decode,
+without an error: about 1 in 1,000 desktop screenshots. Good files written by them still read fine.
+`scx pack` before 0.3.2 says "already packed" even when a PNG has changed since. Run it again before you
+delete any PNGs.
 
 Docs: [npm](scx/js/README.md), [Python](scx/python/README.md), [C](scx/scx-capi/include/scx.h).
 
