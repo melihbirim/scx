@@ -304,7 +304,7 @@ pub unsafe extern "C" fn scx_encode(p: *const u8, len: usize, width: u32, height
     let px = std::slice::from_raw_parts(p, len);
     enc_result(enc_check(len, width, height, channels).map(|(w, h, ch)| {
         let opt = scx_core::Options { threads: 1, ..scx_core::Options::level(level) };
-        scx_core::encode_pixels(px, w, h, ch, &opt).0
+        scx_core::encode_checked(px, None, None, w, h, ch, &opt).0
     }))
 }
 

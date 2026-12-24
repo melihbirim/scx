@@ -14,7 +14,7 @@
 //! "SCXG" | u32 frame count N | u32 group | u32 frame height | ceil(N / group) x u32 block length |
 //! blocks (SCX7 images, each `group` frames high, the last one what is left)
 
-use crate::{decode_frame_ctx, encode_frame_ctx, encode_pixels, info, needs_reference, FrameCtx, Image, Options};
+use crate::{decode_frame_ctx, encode_checked, info, needs_reference, FrameCtx, Image, Options};
 
 const SEQ_MAGIC: &[u8; 4] = b"SCXQ";
 const GROUP_MAGIC: &[u8; 4] = b"SCXG";
@@ -26,7 +26,8 @@ fn max_group(w: usize, h: usize) -> usize {
     (65535 / h).min(MAX_BLOCK_PIXELS / (w * h)).max(1)
 }
 
-/// Live encoder: each frame in, its coded SCX7 frame out, nothing kept but the previous frame.
+/// Live encoder: each frame in, its coded SCX7 frame out, nothing kept but the previous frame. Every
+/// frame is decoded again and compared before it is returned (`encode_checked`).
 /// For streaming (send each frame as it is coded); a key frame comes every `key_interval` frames
 /// or when asked for (e.g. when a viewer joins). Decode each frame in order with
 /// `decode_frame_ctx`.
@@ -37,7 +38,7 @@ pub struct StreamEncoder {
     key: usize,
     opt: Options,
     prev: Vec<u8>,
-    ctx: Option<FrameCtx>,
+    ctx: Option<(FrameCtx, FrameCtx)>, // the encoder's and the decoder's
     since_key: usize,
     out: Vec<u8>,
 }
@@ -59,7 +60,7 @@ impl StreamEncoder {
         }
         let key = force_key || self.prev.is_empty() || self.since_key >= self.key;
         let reference = if key { None } else { Some(&self.prev[..]) };
-        let (out, _, c) = encode_frame_ctx(px, reference, self.ctx.as_ref(), self.w, self.h, self.ch, &self.opt);
+        let (out, c) = encode_checked(px, reference, self.ctx.as_ref(), self.w, self.h, self.ch, &self.opt);
         self.ctx = Some(c);
         self.since_key = if key { 1 } else { self.since_key + 1 };
         self.prev.clear();
@@ -96,7 +97,7 @@ impl SeqEncoder {
 
     fn flush(&mut self) {
         let rows = self.pending.len() / (self.s.w * self.s.ch);
-        self.coded.push(encode_pixels(&self.pending, self.s.w, rows, self.s.ch, &self.s.opt).0);
+        self.coded.push(encode_checked(&self.pending, None, None, self.s.w, rows, self.s.ch, &self.s.opt).0);
         self.pending.clear();
     }
 
@@ -110,13 +111,14 @@ impl SeqEncoder {
             if px.len() != self.s.w * self.s.h * self.s.ch {
                 return Err("frame size does not match the stream".into());
             }
+            self.pending.truncate(self.n % self.group * px.len()); // without a frame that was refused
             self.pending.extend_from_slice(px);
-            self.n += 1;
-            if self.pending.len() < self.group * px.len() {
-                return Ok(0);
+            let full = self.pending.len() == self.group * px.len();
+            if full {
+                self.flush();
             }
-            self.flush();
-            return Ok(self.coded.last().map_or(0, |c| c.len()));
+            self.n += 1;
+            return Ok(if full { self.coded.last().map_or(0, |c| c.len()) } else { 0 });
         }
         let c = self.s.encode(px, false)?.to_vec();
         let n = c.len();
@@ -136,6 +138,7 @@ impl SeqEncoder {
 
     /// The SCXQ file (group mode: SCXG).
     pub fn finish(mut self) -> Vec<u8> {
+        self.pending.truncate(self.n % self.group.max(1) * self.s.w * self.s.h * self.s.ch);
         if !self.pending.is_empty() {
             self.flush();
         }

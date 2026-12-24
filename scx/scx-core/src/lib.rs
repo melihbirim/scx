@@ -711,6 +711,31 @@ pub fn encode_frame_ctx(px: &[u8], reference: Option<&[u8]>, ctx: Option<&FrameC
     }
 }
 
+/// `encode_frame_ctx` for output that is kept or sent: the frame is decoded again and compared with
+/// `px`, so a bug in the encoder cannot end in a file that nothing can read. When it does not match,
+/// it is coded as a key frame at other settings. `ctx` holds the previous frame's encoder and decoder
+/// contexts, kept apart so that a difference between them shows. Returns the coded frame and both
+/// contexts for the next one. Panics if no setting gives a frame that decodes to `px`.
+pub fn encode_checked(px: &[u8], reference: Option<&[u8]>, ctx: Option<&(FrameCtx, FrameCtx)>, w: usize, h: usize, channels: usize, opt: &Options) -> (Vec<u8>, (FrameCtx, FrameCtx)) {
+    let other = |l| Options { photo: false, threads: opt.threads, frame_rows: opt.frame_rows, ..Options::level(l) };
+    for (reference, opt) in [(reference, opt), (None, &other(0)), (None, &other(9))] {
+        let (out, _, enc) = encode_frame_ctx(px, reference, ctx.map(|c| &c.0), w, h, channels, opt);
+        let back = decode_frame_ctx(&out, reference, ctx.map(|c| &c.1), opt.threads.max(1));
+        #[cfg(test)]
+        let back = tests::spoil(back);
+        match back {
+            Ok((img, dec)) if (img.width, img.height, img.channels) == (w, h, channels) && img.data == px => return (out, (enc, dec)),
+            _ => {
+                #[cfg(test)]
+                assert!(tests::SPOIL.get().is_some(), "the encoder wrote a frame that does not decode");
+                // not eprintln, which panics when nobody reads stderr
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), b"scx: a coded frame did not decode to its pixels; coding it another way (please report this)\n");
+            }
+        }
+    }
+    panic!("no setting codes this frame correctly");
+}
+
 /// pw = bytes (channels) per pixel, 1..4. `rgb` holds `top` reference rows, then the h rows coded.
 fn encode_body(rgb: &[u8], w: usize, h: usize, top: usize, prev: Option<&FrameCtx>, opt: &Options, pw: usize) -> (Vec<u8>, Stats, FrameCtx) {
     encode_body_prof(rgb, w, h, top, prev, opt, pw, std::env::var_os("SCX_PROF").is_some())
@@ -1973,6 +1998,76 @@ fn rgb_to_pw<'a>(row: &'a [u8], pw: usize, tmp: &'a mut Vec<u8>) -> &'a [u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    thread_local! {
+        /// How many of the next checks in `encode_checked` see a wrong pixel; None = none, and a check that fails is a bug.
+        pub static SPOIL: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+    pub fn spoil(mut back: Result<(Image, FrameCtx), String>) -> Result<(Image, FrameCtx), String> {
+        if let Some(n) = SPOIL.get().filter(|&n| n > 0) {
+            SPOIL.set(Some(n - 1));
+            back.as_mut().unwrap().0.data[0] ^= 1;
+        }
+        back
+    }
+    #[test]
+    fn a_frame_that_fails_its_check_is_coded_again() {
+        let (w, h) = (160, 96);
+        let fr: Vec<Vec<u8>> = (0..9).map(|t| (0..w * h * 3).map(|i| if (i / 3 % w + 5 * t) / 9 % 4 == 0 { 40 * t as u8 } else { 230 }).collect()).collect();
+        let key = |f: &[u8]| !needs_reference(f);
+        for bad in [1, 2] {
+            let mut s = seq::SeqEncoder::new(w, h, 3, 4, &Options::default()).unwrap();
+            let mut g = seq::SeqEncoder::grouped(w, h, 3, 9, &Options::default()).unwrap();
+            for (k, f) in fr.iter().enumerate() {
+                SPOIL.set(Some(if k == 2 { bad } else { 0 }));
+                s.add(f).unwrap();
+                SPOIL.set(Some(if k == 8 { bad } else { 0 })); // the group is coded with its last frame
+                g.add(f).unwrap();
+            }
+            let (s, g) = (s.finish(), g.finish());
+            // coded again as a key frame, and the regular ones (every 4th) stay where readers look for them
+            assert_eq!(seq::frames(&s).unwrap().into_iter().map(key).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|k| k % 4 == 0 || k == 2));
+            for data in [s, g] {
+                let mut n = 0;
+                seq::decode_sequence(&data, 1, |k, img| {
+                    assert!(img.data == fr[k], "frame {k}");
+                    n += 1;
+                }).unwrap();
+                assert_eq!(n, fr.len());
+            }
+        }
+        // nothing is returned when no setting gives the right pixels, and the encoder goes on after it
+        let mut s = seq::StreamEncoder::new(w, h, 3, 60, &Options::default()).unwrap();
+        let first = s.encode(&fr[0], false).unwrap().to_vec();
+        SPOIL.set(Some(3));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.encode(&fr[1], false).map(|_| ()))).is_err());
+        let next = s.encode(&fr[2], false).unwrap().to_vec();
+        SPOIL.set(None);
+        let (a, ctx) = decode_frame_ctx(&first, None, None, 1).unwrap();
+        assert!(decode_frame_ctx(&next, Some(&a.data), Some(&ctx), 1).unwrap().0.data == fr[2]);
+        // group mode: a refused frame is not in the file, also when it is given again
+        for again in [false, true] {
+            let mut g = seq::SeqEncoder::grouped(w, h, 3, 4, &Options::default()).unwrap();
+            let mut want = Vec::new();
+            for (k, f) in fr.iter().enumerate() {
+                SPOIL.set(Some(if k == 3 { 3 } else { 0 }));
+                let mut ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| g.add(f).unwrap())).is_ok();
+                assert_eq!(ok, k != 3);
+                if again && !ok {
+                    ok = g.add(f).is_ok();
+                }
+                if ok {
+                    want.push(f);
+                }
+            }
+            let mut n = 0;
+            seq::decode_sequence(&g.finish(), 1, |k, img| {
+                assert!(img.data == *want[k], "frame {k}");
+                n += 1;
+            }).unwrap();
+            assert_eq!(n, want.len());
+        }
+        SPOIL.set(None);
+    }
     fn roundtrip(rgb: &[u8], w: usize, h: usize) -> usize {
         for l in [0, 9] {
             let (enc, _) = encode(rgb, w, h, &Options::level(l));
@@ -2185,7 +2280,8 @@ mod tests {
         assert!(same.len() < 200, "identical frame took {} bytes", same.len());
     }
     /// Writes fuzz seeds (single images and reference frames) to $SCX_SEED_DIR.
-    /// `SCX_SEED_DIR=fuzz/seeds cargo test --release -- --ignored write_fuzz_seeds`
+    /// `SCX_SEED_DIR=/tmp/seeds cargo test --release -- --ignored write_fuzz_seeds`
+    /// Do not write over the seeds in the repository: tests/golden.rs needs them as they are.
     #[test]
     #[ignore]
     fn write_fuzz_seeds() {

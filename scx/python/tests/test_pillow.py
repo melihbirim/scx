@@ -44,6 +44,10 @@ def test_palette_and_bilevel_keep_pixels():
     p.info["transparency"] = 0
     _, out = roundtrip(p)
     assert out.mode == "RGBA" and np.array_equal(np.asarray(out), np.asarray(p.convert("RGBA")))
+    # given to scx itself, a palette image would come out as an array of palette numbers
+    for add in (scx.encode, scx.encode_webp, scx.SequenceWriter().add, scx.StreamEncoder().encode):
+        with pytest.raises(ValueError, match="palette"):
+            add(p)
     bw = rgb.convert("1")
     _, out = roundtrip(bw)
     assert out.mode == "L" and np.array_equal(np.asarray(out), np.asarray(bw.convert("L")))

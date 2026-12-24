@@ -60,8 +60,8 @@ the size against SCX.
 | H.264 lossless (x264 medium) | 5.98 MB | 12× | 24.10 MB | 5.79× | yes |
 | The PNG frames as Chrome sent them | 53.72 MB | 107× | 35.09 MB | 8.43× | yes |
 
-SCX encode: 9 ms a frame at 720p, 18 ms at 1080p, one thread. The player showed all 190 frames of
-the browsing file identical to the recorded ones, in order and after seeks. More numbers: REPORT.md.
+SCX encode: 9 ms a frame at 720p, 18 ms at 1080p, one thread, before the check of
+every frame (+12–43%). The player showed all 190 frames of the browsing file identical to the recorded ones, in order and after seeks. More numbers: REPORT.md.
 
 On real websites the result depends on the page. An agent-style run across eight live sites
 (143 s, 236 frames at 720p) records to 10.90 MB: 7.3× smaller than the PNG frames, 2.4× larger than

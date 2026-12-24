@@ -7,8 +7,8 @@ numpy in and out.
 pip install scx-codec   # Linux x86_64/aarch64, macOS arm64/x86_64, Windows x64
 ```
 
-**Alpha.** The format may change. A 0.x file may not decode with the next release. Keep
-originals until 1.0.
+**Alpha.** The API may change before 1.0. Stored files stay readable: every release reads what earlier
+releases wrote.
 
 **Use 0.3.2 or later.** Versions before 0.3.1 can write an `.scx` or `.scxq` file that nothing can decode,
 without an error: about 1 in 1,000 desktop screenshots. Good files written by them still read fine.
@@ -41,9 +41,20 @@ r[17], r[-1]                                      # random access from nearest k
 for frame in r: ...
 ```
 
+Every frame is decoded again and compared, then written to `run.scxq.part`, before `add` returns.
+Leaving the block makes `run.scxq` from it in one step, and replaces a file of that name. Also after an
+exception: a failed run is the one to keep. `close()` discards. After a kill (not a power cut):
+
+```python
+scx.recover("run.scxq.part", "run.scxq")          # number of frames saved
+```
+
+Then delete the `.part` file. While it is there, the next run writes `run.scxq.2.part`.
+
 For finished runs, `group=60` codes up to 60 frames together. ~46 KB per 1080p frame: 6x smaller
 than one WebP per screenshot. The group's pixels stay in memory (60 frames of 1080p: 373 MB), here
-(1.2x that, up to 2.7x with many photos) and in the reader. Versions up to 0.2.1 can't read these files.
+(about 2.2x that, up to 10x with full-screen photos) and in the reader. With a path, the groups are coded
+at the end, from the `.part` file: 1.2–2x the time of `SequenceWriter(group=60)` without one. Versions up to 0.2.1 can't read these files.
 
 ```python
 with scx.SequenceWriter("run.scxq", group=60) as w: ...
@@ -105,7 +116,8 @@ im.save("out.webp", format="SCXWEBP")             # fast lossless WebP
 first.save("run.scxq", save_all=True, append_images=rest, key_interval=60)
 ```
 
-P and 1 images are stored as RGB(A) or L, same pixels. A PNG with one transparent color is stored as RGBA. 16-bit, float and CMYK are refused.
+P and 1 images are stored as RGB(A) or L, same pixels. (`scx.encode` and `SequenceWriter` refuse P: pass
+`img.convert("RGB")`.) A PNG with one transparent color is stored as RGBA. 16-bit, float and CMYK are refused.
 
 ## Notes
 
@@ -113,7 +125,10 @@ P and 1 images are stored as RGB(A) or L, same pixels. A PNG with one transparen
 - Decode refuses images over `max_pixels` (default 2^28).
 - `ValueError` for bad arguments. `scx.ScxError` for corrupt data. Pixels are checksummed. The
   frame count and group size in a `.scxq` file are not.
-- Native calls release the GIL.
+- Native calls release the GIL. One reader or writer can be shared by threads: its calls run one at a
+  time. For parallel reads, open one reader per thread. After a fork, open the reader in the child.
+- To stop on SIGTERM, raise or call `sys.exit()` in the handler: the `with` block then saves the run.
+  Calling `finish()` there raises an error when the signal comes in the middle of an `add()`.
 
 ## Build
 
