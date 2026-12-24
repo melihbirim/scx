@@ -106,7 +106,7 @@ checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
 
 [[package]]
 name = "scx-capi"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "scx-core",
  "scx-webp",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "scx-cli"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "image-webp",
  "png",
@@ -124,11 +124,11 @@ dependencies = [
 
 [[package]]
 name = "scx-core"
-version = "0.3.3"
+version = "0.4.0"
 
 [[package]]
 name = "scx-wasm"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "scx-core",
  "scx-webp",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "scx-webp"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "image-webp",
 ]
