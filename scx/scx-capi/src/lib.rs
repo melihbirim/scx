@@ -111,7 +111,7 @@ pub unsafe extern "C" fn scx_encode(
     }
     let opts = core_options(opt);
     let src = std::slice::from_raw_parts(px, stride * (h - 1) + ch * w);
-    let r = catch_unwind(AssertUnwindSafe(|| scx_core::encode_pixels(&packed(src, w, h, ch, stride), w, h, ch, &opts).0));
+    let r = catch_unwind(AssertUnwindSafe(|| scx_core::encode_checked(&packed(src, w, h, ch, stride), None, None, w, h, ch, &opts).0));
     match r {
         Ok(v) => {
             give(v, out, out_len);

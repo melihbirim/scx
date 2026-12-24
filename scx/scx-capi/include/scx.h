@@ -9,6 +9,11 @@
 extern "C" {
 #endif
 
+/* Threads: any function may be called from any thread, but an encoder or decoder handle is for one
+   thread at a time, up to the end of your use of a frame it lent you. Use a lock, or one handle per
+   thread.
+   Everything an SCX encoder returns has been decoded again and compared with its pixels. */
+
 #define SCX_OK 0
 #define SCX_ERR_ARG 1      /* bad argument */
 #define SCX_ERR_CORRUPT 2  /* not an SCX file, truncated, or checksum mismatch */

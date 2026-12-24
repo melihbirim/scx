@@ -75,8 +75,7 @@ pip install "scx-codec==0.3.2" huggingface_hub
 Any frame, in any order. The first one decodes its group of up to 60 frames and keeps it in memory
 (about 370 MB at 1080p), the rest come from there.
 
-SCX is at 0.x. A later version may not read these files, so keep the version pinned. The original
-PNGs stay available at the source.
+Later versions of scx-codec read these files too. The original PNGs stay available at the source.
 
 ## Citation
 

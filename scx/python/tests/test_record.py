@@ -123,6 +123,27 @@ def test_other_sizes_are_skipped():
     assert rec.skipped == 1 and rec.frames == 2 and np.array_equal(out[1], b)
 
 
+def test_a_frame_that_cannot_be_written_is_an_error_at_the_end():
+    page, path = FakePage(), os.path.join(tempfile.mkdtemp(), "missing", "run.scxq")
+    with pytest.raises(FileNotFoundError):
+        with Recorder(page, path):
+            try:
+                page.cdp.frame(ui(0))
+            except FileNotFoundError:
+                pass  # Playwright prints errors of event handlers, and may do no more
+    # the frame held back by max_fps can't be written at the end: the others are
+    path, now = os.path.join(tempfile.mkdtemp(), "run.scxq"), [0.0]
+    with pytest.raises(OSError, match="disk full"):
+        with Recorder(page, path, clock=lambda: now[0]) as rec:
+            for now[0], t in ((0, 0), (1, 1), (1.05, 2)):
+                page.cdp.frame(ui(t))
+
+            def full(_):
+                raise OSError("disk full")
+            rec._writer.add = full
+    assert len(scx.SequenceReader(path)) == 2 and os.path.exists(path + ".json")
+
+
 def test_written_when_the_block_raises_and_nothing_without_frames():
     page, path = FakePage(), os.path.join(tempfile.mkdtemp(), "run.scxq")
     with pytest.raises(RuntimeError):

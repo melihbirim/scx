@@ -13,6 +13,7 @@ faster, the recording holds the picture that was on screen each time a frame is 
 at that rate would see it. Frame times go next to the file as run.scxq.json.
 
 The recording is written on exit, also when the block raised: a failed run is the one to keep.
+After a kill, scx.recover("run.scxq.part", "run.scxq") saves the frames, but not their times.
 Playwright delivers frames only while one of its calls runs, so wait with page.wait_for_timeout(),
 not time.sleep(). stop() adds the screen as it is at that moment.
 Needs Pillow (to read the PNG frames): pip install "scx-codec[pillow]".
@@ -42,16 +43,17 @@ class Recorder:
                  max_fps: Optional[float] = 5.0, clock: Callable[[], float] = time.monotonic):
         if max_fps is not None and max_fps <= 0:
             raise ValueError("max_fps must be > 0 or None")
-        self.page, self.path = page, path
+        self.page, self.path = page, os.path.abspath(path)  # the block may change the working directory
         self._gap = 0.0 if max_fps is None else 1.0 / max_fps
         self._clock = clock
-        self._writer = SequenceWriter(path, key_interval=key_interval, level=level, threads=threads)
+        self._writer = SequenceWriter(self.path, key_interval=key_interval, level=level, threads=threads)
         self._cdp = None
         self._t0 = 0.0
         self._stamp0: Optional[float] = None  # browser time at the start
         self._seen = 0.0  # time of the newest frame
         self._last: Optional[np.ndarray] = None
         self._pending: Optional[tuple] = None  # (time, frame) held back by max_fps
+        self._failed: Optional[Exception] = None  # the first frame that could not be written
         self.times: list = []
         self.skipped = 0
         self.received = 0
@@ -72,7 +74,11 @@ class Recorder:
         return self
 
     def _store(self, t: float, frame: np.ndarray) -> None:
-        self._writer.add(frame)
+        try:
+            self._writer.add(frame)
+        except Exception as e:
+            self._failed = self._failed or e  # Playwright may only print it: stop() raises it again
+            raise
         self.times.append(round(t, 3))
         self._last = frame
 
@@ -118,31 +124,37 @@ class Recorder:
 
     def stop(self) -> None:
         """Take a last picture, stop the screencast and write the recording (and its .json of
-        frame times)."""
-        if self._cdp is None:
+        frame times). Raises the error of a frame that could not be written, after writing the others."""
+        if self._writer._done or (self._cdp is None and not self.times):
             return
+        if self._cdp is not None:  # else a stop() that could not write the file is called again
+            try:
+                # the screen as it is now: a change made just before stop() may not have been sent yet
+                shot = self._cdp.send("Page.captureScreenshot", {"format": "png"})
+                if shot and shot.get("data"):
+                    self._add(self._clock() - self._t0, shot["data"])
+                self._cdp.send("Page.stopScreencast")
+            except Exception:
+                pass  # the page or browser is already gone; what was captured is still written
+            cdp, self._cdp = self._cdp, None
+            try:
+                cdp.detach()
+            except Exception:
+                pass
         try:
-            # the screen as it is now: a change made just before stop() may not have been sent yet
-            shot = self._cdp.send("Page.captureScreenshot", {"format": "png"})
-            if shot and shot.get("data"):
-                self._add(self._clock() - self._t0, shot["data"])
-            self._cdp.send("Page.stopScreencast")
+            self._flush()
         except Exception:
-            pass  # the page or browser is already gone; what was captured is still written
-        cdp, self._cdp = self._cdp, None
-        try:
-            cdp.detach()
-        except Exception:
-            pass
-        self._flush()
+            pass  # raised below, after the other frames are written
         if self.times:
             self._writer.finish()
             shape = self._last.shape
             meta = {"width": shape[1], "height": shape[0], "frames": len(self.times), "times": self.times}
-            with open(os.fspath(self.path) + ".json", "w") as f:
+            with open(self.path + ".json", "w") as f:
                 json.dump(meta, f)
         else:
             self._writer.close()
+        if self._failed is not None:
+            raise self._failed
 
     def __enter__(self) -> "Recorder":
         return self.start()

@@ -24,8 +24,10 @@ outputs: `corpus2/`, `bench.py`.
   [Dataset](https://huggingface.co/datasets/m1im/osworld-verified-scx),
   [viewer](https://huggingface.co/spaces/m1im/osworld-agent-runs), scripts in `scx/examples/osworld`.
 - One WebP per screenshot on OSWorld is measured on every 8th screenshot (1,094).
-- Encode, one thread, Apple M2 Pro: 187 Mpx/s in group mode, 122 with key frames (GUI-360).
-  zstd -19 is about 8x slower than group mode.
+- Encode, one thread, Apple M2 Pro: 164 Mpx/s in group mode, 115 with key frames (GUI-360).
+  zstd -19 is about 7x slower than group mode. This includes the check: every frame is decoded again and
+  compared. Without it: 187 and 124. On six OSWorld runs the check adds 12–43% to the encode time at
+  level 5 and 47–72% at level 0.
 - Group mode keeps up to 60 frames in memory, 373 MB at 1080p, when writing and reading.
 
 ## Single screenshots
@@ -36,8 +38,8 @@ outputs: `corpus2/`, `bench.py`.
 | WebP lossless (libwebp default) | 0.515 | 3.54 | 1.123 | 0.233 |
 | SCX against WebP | 2% smaller | 10% larger | 2% larger | 17% larger |
 
-Encode speed, one thread, Apple M2 Pro: 12x libwebp on 60 OSWorld screenshots (37 against 3.0 Mpx/s),
-6x on 31 GUI-360 screenshots (143 against 25).
+Encode speed, one thread, Apple M2 Pro, with the check: 9x libwebp on 60 OSWorld screenshots (27 against
+3.0 Mpx/s), 5x on 31 GUI-360 screenshots (130 against 25).
 
 ## The WebP encoder (`scx-webp`)
 

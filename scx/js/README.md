@@ -10,8 +10,8 @@ Lossless image encoding in WebAssembly. Browser and Node 18+. No dependencies.
 
 Output is byte-identical to the native Rust encoders.
 
-**Alpha.** The SCX format may change. A 0.x file may not decode with the next release. WebP
-output is standard WebP and is not affected.
+**Alpha.** The API may change before 1.0. Stored SCX files stay readable: every release reads what earlier
+releases wrote. WebP output is standard WebP.
 
 ```sh
 npm i scx-codec

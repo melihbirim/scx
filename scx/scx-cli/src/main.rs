@@ -125,7 +125,7 @@ fn main() {
         "enc" => (|| {
             let to = args.get(3).ok_or("usage: scx enc IN.png OUT.scx")?;
             let (px, w, h, ch) = load_png(Path::new(&args[2]))?;
-            let (out, _) = encode_pixels(&px, w, h, ch, &opt);
+            let (out, _) = scx_core::encode_checked(&px, None, None, w, h, ch, &opt);
             fs::write(to, out).map_err(|e| e.to_string())
         })(),
         "dec" => (|| {

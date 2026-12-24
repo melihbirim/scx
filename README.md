@@ -6,7 +6,7 @@ Lossless screenshot codec. Fast WebP encoder. Rust. BSD-3-Clause.
 
 | | Gain |
 |---|---|
-| Encode | 6–12x faster than WebP lossless. |
+| Encode | 5–9x faster than WebP lossless. |
 | Sequences | Stored runs: 6x smaller than one WebP per screenshot, 22% smaller than animated WebP. |
 | WebP | Standard files, 2–12x faster than libwebp. 5% smaller to 9% larger, by content. |
 | Browser | Lossless WebP from a canvas. The same file in every browser. |
@@ -15,7 +15,8 @@ Single images are close to WebP's size: 2% smaller on web pages, 2–17% larger 
 screenshots. The gain is speed.
 Browsers don't read SCX. Serve WebP for viewing.
 
-Bit-exact. Pixels are checksummed. Fuzzed. Numbers: [`REPORT.md`](REPORT.md).
+Bit-exact. Every SCX frame is decoded again and compared as it is written. Checksummed. Fuzzed.
+Numbers: [`REPORT.md`](REPORT.md).
 
 ## Best for
 
@@ -25,7 +26,8 @@ Pixel-exact screens that change a lot, encoded fast.
   decoder in the browser. Animated WebP is a finished file, not a stream.
 - **Busy sessions.** At one screenshot a second: 23.8 KB per 1080p frame, against 28.7 for the
   best animated WebP.
-- **Encode speed.** 32 ms per 1080p frame in a sequence, against 125 ms for libwebp's animation.
+- **Encode speed.** 32 ms per 1080p frame in a sequence, against 125 ms for libwebp's animation. The
+  check of every frame adds 12–43% to that.
 - **Recording a browser session.** `scx.record` stores every screen change of a Playwright page,
   pixel-exact. On text and UI screens the file is smaller than lossy video: one minute of a chat
   with streaming text at 720p is 0.5 MB, 3x smaller than lossy H.264 (x264 veryfast) and 107x smaller
@@ -50,9 +52,9 @@ Anything that takes screenshots all the time.
     405 MB. [Step through them](https://huggingface.co/spaces/m1im/osworld-agent-runs).
     From Python: `SequenceWriter(group=60)`.
   - Against `zstd -19 --long=30` on raw frames: 14% smaller in total, thanks to runs with photos.
-    Without photos they are even. SCX encodes about 8x faster.
-  - Needs memory: the pixels of 60 frames, 373 MB at 1080p. While writing 1.2x that, up to 2.7x
-    when every screen has new photos.
+    Without photos they are even. SCX encodes about 7x faster.
+  - Needs memory: the pixels of 60 frames, 373 MB at 1080p. While writing about 2.2x that, up to 10x
+    when every screen is a new full-screen photo.
   - The default mode codes each frame as it comes: ~58 MB, about the size of animated WebP.
   - Need a file that plays in every browser? `scx webpanim DIR -o run.webp` (Rust and CLI only).
 - **Test runs.** Playwright or Selenium screenshots per step. Keep every run, not just failures.
@@ -73,8 +75,11 @@ from PIL import Image
 with scx.SequenceWriter("run.scxq", key_interval=60) as w:
     for step in agent.run():
         png = page.screenshot()                       # Playwright, or any screenshot
-        w.add(np.asarray(Image.open(io.BytesIO(png))))
+        w.add(np.asarray(Image.open(io.BytesIO(png)).convert("RGB")))  # "RGBA" if pages are transparent
 ```
+
+Every step is in `run.scxq.part` when `add` returns. An exception in the loop still writes the file.
+After a kill, `scx.recover("run.scxq.part", "run.scxq")` saves every step. Then delete the `.part` file.
 
 ### Hugging Face dataset
 
@@ -118,4 +123,5 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release
 
 Design: [`DESIGN.md`](DESIGN.md). Benchmark scripts: `bench.py`, `corpus2/tools`.
 
-Alpha. Format may change before 1.0.
+Alpha. The API may change before 1.0. Stored files stay readable: every release reads what earlier
+releases wrote, and a test on files of earlier releases guards it.

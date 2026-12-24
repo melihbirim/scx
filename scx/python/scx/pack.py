@@ -155,13 +155,13 @@ def pack_run(files: list[Path], out: Path, threads: int = 1, force: bool = False
             for f, a in zip(files, _load_all(files, pool, threads)):
                 if a.shape not in parts:
                     path = out if not parts else out.with_name(f"{out.name[:-5]}.part{len(parts) + 1}.scxq")
-                    parts[a.shape] = SequenceWriter(tmp(path), group=GROUP, threads=threads), path, []
+                    parts[a.shape] = SequenceWriter(group=GROUP, threads=threads), path, []
                 writer, path, digests = parts[a.shape]
                 writer.add(a)
                 index.append({"name": f.name, "file": path.name, "frame": len(digests)})
                 digests.append(_digest(a))
         for writer, path, digests in parts.values():
-            writer.finish()
+            tmp(path).write_bytes(writer.finish())
             with SequenceReader(tmp(path), threads=threads, max_pixels=None) as r:
                 if [_digest(a) for a in r] != digests:
                     raise ScxError(f"{path.name} does not decode to the same pixels; please report this")

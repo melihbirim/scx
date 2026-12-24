@@ -34,6 +34,8 @@ Measured in a headless Chromium (all frames verified bit-exact, two viewers, one
 | Terminal running `top`, 1280×800 | 2 fps (screen changes) | 2.4–5.5 KB | 0.04–0.08 Mbit/s | 49 Mbit/s | 9 ms | 3–3.5 ms |
 | Web page scrolling, 1920×1080 replay | 10.5 fps | 11–12 KB | ~1 Mbit/s | 520 Mbit/s | 11 ms | 6–7 ms |
 
+Encode is before the check of every frame, which adds about 10% here.
+
 Test of the decoder alone: `python test/make_ref.py DIR && node test/wasm_test.mjs DIR`.
 
 ## Encoding in the browser

@@ -15,19 +15,27 @@ Images are numpy uint8 arrays: (h, w) gray, or (h, w, c) with c = 1 gray, 2 gray
     len(r), r.shape, r[17], r[-1]           # random access
     for frame in r: ...                     # in order
 
-The native library is called through ctypes, which releases the GIL during each call.
+The native library is called through ctypes, which releases the GIL during each call. One object can
+be used from several threads; its calls then run one at a time. A signal handler that comes in the middle of
+a call can't use the same object: raise or call sys.exit() there, and a with block saves the run.
 """
 from __future__ import annotations
 
 import ctypes as C
+import errno
+import functools
+import itertools
 import os
+import shutil
+import struct
 import sys
+import threading
 from pathlib import Path
 from typing import Iterator, Optional, Union
 
 import numpy as np
 
-__all__ = ["encode", "decode", "info", "encode_webp", "SequenceWriter", "SequenceReader", "StreamEncoder", "ScxError"]
+__all__ = ["encode", "decode", "info", "encode_webp", "SequenceWriter", "SequenceReader", "StreamEncoder", "recover", "ScxError"]
 __version__ = "0.3.3"
 
 _OK, _ERR_ARG, _ERR_CORRUPT, _ERR_INTERNAL, _END = 0, 1, 2, 3, 4
@@ -77,6 +85,22 @@ class _Options(C.Structure):
 _lib = _load()
 
 
+def _one_at_a_time(method):
+    """Calls of other threads wait. A call inside a call, made by a signal handler, would wait for
+    itself, or free or change the memory the outer call is reading: it is refused."""
+    @functools.wraps(method)
+    def call(self, *args, **kw):
+        with self._lock:
+            if self._busy:
+                raise RuntimeError(f"{method.__name__}() inside another call on the same object: in a signal handler, raise or exit")
+            self._busy = True
+            try:
+                return method(self, *args, **kw)
+            finally:
+                self._busy = False
+    return call
+
+
 def _check(rc: int) -> None:
     if rc == _OK:
         return
@@ -96,6 +120,8 @@ def _options(level: int, threads: int, photo: bool) -> _Options:
 
 def _pixels(img) -> tuple[np.ndarray, int, int, int, int]:
     """(array, width, height, channels, row stride); rows may be padded, pixels must be packed."""
+    if getattr(img, "mode", None) in ("P", "PA"):  # a Pillow image: NumPy would give palette numbers, not colours
+        raise ValueError('palette image: pass img.convert("RGB")')
     a = np.asarray(img)
     if a.dtype != np.uint8:
         raise ValueError(f"pixels must be uint8, not {a.dtype}")
@@ -184,74 +210,209 @@ def decode(data, threads: int = 1, max_pixels: Optional[int] = 1 << 28) -> np.nd
         _lib.scx_free(out, n.value)
 
 
+_PART = b"SCXP"  # a .part file: "SCXP" | u32 key_interval | (u32 length, coded frame) for each frame
+
+
+def _sequence(coded: list, key_interval: int) -> bytes:
+    """An SCXQ file of these coded frames."""
+    return b"".join([b"SCXQ", struct.pack(f"<{2 + len(coded)}I", len(coded), key_interval, *map(len, coded)), *coded])
+
+
+def _part_frames(data: bytes) -> tuple[list, int]:
+    """The coded frames in a .part file, up to the first that is not whole, and its key_interval."""
+    if data[:4] != _PART or len(data) < 8:
+        raise ScxError("not a .part file of a SequenceWriter")
+    coded, pos = [], 8
+    while pos + 4 <= len(data):
+        end = pos + 4 + int.from_bytes(data[pos:pos + 4], "little")
+        try:
+            if end > len(data) or info(data[pos + 4:end]) != info(coded[0] if coded else data[pos + 4:end]):
+                break
+        except ScxError:
+            break
+        coded.append(data[pos + 4:end])
+        pos = end
+    return coded, int.from_bytes(data[4:8], "little")
+
+
+def _write_file(path: str, data: bytes, tmp: str) -> None:
+    """path holds all of data, or on an error what it held before."""
+    try:
+        with open(tmp, "wb") as f:
+            if os.path.exists(path):
+                shutil.copymode(path, tmp)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def recover(part: Union[str, os.PathLike], path: Union[str, os.PathLike]) -> int:
+    """Make a sequence file at path from the .part file of a SequenceWriter that was killed. Returns
+    the number of frames: every one whose add() had returned. The .part file is left as it is."""
+    if os.path.exists(path):
+        raise FileExistsError(errno.EEXIST, "already there", os.fspath(path))
+    coded, key_interval = _part_frames(Path(part).read_bytes())
+    n = 0
+    try:
+        for _ in SequenceReader(_sequence(coded, key_interval), max_pixels=None):
+            n += 1
+    except ScxError:
+        pass  # damaged from here on
+    if n == 0:
+        raise ScxError("no whole frame in the .part file")
+    _write_file(os.fspath(path), _sequence(coded[:n], key_interval), os.fspath(path) + ".tmp")
+    return n
+
+
 class SequenceWriter:
     """Screenshots of one size, each coded against the previous one, with a key frame every
-    key_interval frames (bounds random-access cost). Frames are coded as they are added.
+    key_interval frames (bounds random-access cost). Frames are coded as they are added, and each is
+    decoded again and compared.
+
+    With a path, every frame is in path + ".part" when add() returns. finish() makes the file from it,
+    in one step, and removes it: a file that was at path is replaced. After a kill (not a power cut),
+    recover("run.scxq.part", "run.scxq") saves every frame; then delete the .part file, because while
+    it is there the next run writes run.scxq.2.part.
 
     group=N (e.g. 60) is for storing finished runs: N frames are held and coded together, so each
     can copy from all the ones before it. Smaller files, but the group's pixels stay in memory
-    (60 frames of 1080p RGB: 373 MB), here and in the reader. key_interval is then not used.
+    (60 frames of 1080p RGB: 373 MB), here and in the reader. key_interval is then not used. With a
+    path, the .part file is coded at level 0 and the groups are coded from it in finish().
 
     finish() returns the file's bytes (and writes it to path, if given). As a context manager it
-    finishes on a clean exit and discards on an exception."""
+    finishes on exit, also when the block raised: a failed run is the one to keep. close() discards."""
 
     def __init__(self, path: Union[str, os.PathLike, None] = None, key_interval: int = 60, level: int = 5, threads: int = 1, photo: bool = True, group: int = 0):
+        self._lock, self._busy = threading.RLock(), False
+        self._enc = C.c_void_p()
+        self._part = None  # with a path: the open .part file, the encoder of its frames and where each ends
+        self._live: Optional[StreamEncoder] = None
+        self._ends: list = []
+        self._broken = False  # the encoder has seen a frame that is not in the .part file
+        self._keep = False  # close() leaves the .part file
+        self._done = False
         if key_interval < 1:
             raise ValueError("key_interval must be >= 1")
         if group < 0:
             raise ValueError("group must be >= 0")
-        self.path, self.key_interval, self.group = path, key_interval, group
+        self.path, self.key_interval, self.group = path, min(key_interval, 2**32 - 1), group
         self._opt = _options(level, threads, photo)
-        self._enc = C.c_void_p()
+        self._args = {"level": level, "threads": threads, "photo": photo}
         self.shape: Optional[tuple] = None
         self.frames = 0
-        self._done = False
 
+    @_one_at_a_time
     def add(self, img) -> None:
         if self._done:
             raise ValueError("sequence already finished")
         a, w, h, ch, stride = _pixels(img)
-        if self.shape is None:
-            new, every = (_lib.scx_seq_encoder_new_grouped, self.group) if self.group else (_lib.scx_seq_encoder_new, self.key_interval)
-            _check(new(w, h, ch, every, C.byref(self._opt), C.byref(self._enc)))
-            self.shape = np.shape(img)
-        elif (h, w, ch) != (self.shape[0], self.shape[1], 1 if len(self.shape) == 2 else self.shape[2]):
+        if self.shape is not None and (h, w, ch) != (self.shape[0], self.shape[1], 1 if len(self.shape) == 2 else self.shape[2]):
             raise ValueError(f"frame shape {np.shape(img)} differs from the sequence's {self.shape}")
-        _check(_lib.scx_seq_encoder_add(self._enc, _ptr(a), stride))
-        self.frames += 1
+        if self.path is not None:
+            self._append(a)
+        else:
+            if not self._enc:
+                new, every = (_lib.scx_seq_encoder_new_grouped, self.group) if self.group else (_lib.scx_seq_encoder_new, self.key_interval)
+                _check(new(w, h, ch, every, C.byref(self._opt), C.byref(self._enc)))
+            _check(_lib.scx_seq_encoder_add(self._enc, _ptr(a), stride))
+        if self.shape is None:
+            self.shape = np.shape(img)
+        self.frames = len(self._ends) or self.frames + 1
 
+    def _append(self, a: np.ndarray) -> None:
+        """Code a frame and put it at the end of the .part file."""
+        if self._part is None:
+            self._live = StreamEncoder(self.key_interval, **{**self._args, "level": 0} if self.group else self._args)
+            self._target = os.path.realpath(self.path)
+            for n in itertools.count(1):  # never over the .part file of another run
+                try:
+                    self._part = open(self._target + (".part" if n == 1 else f".{n}.part"), "x+b", buffering=0)
+                    break
+                except FileExistsError:
+                    pass
+            if os.path.exists(self._target):
+                shutil.copymode(self._target, self._part.name)
+        # readers look for a key frame every key_interval frames; and nothing may refer to a frame
+        # that was coded but not stored
+        key = self._broken or len(self._ends) % self.key_interval == 0
+        self._broken = True
+        coded = self._live.encode(a, key=key)
+        end = self._ends[-1] if self._ends else 0
+        rec = (b"" if end else _PART + struct.pack("<I", self.key_interval)) + struct.pack("<I", len(coded)) + coded
+        self._part.seek(end)  # over what a failed write left
+        if self._part.write(rec) != len(rec):
+            raise OSError(errno.ENOSPC, "the frame was not written whole", self._part.name)
+        self._ends.append(end + len(rec))
+        self._broken = False
+
+    @_one_at_a_time
     def finish(self) -> bytes:
+        """The file. When writing it to path fails, the frames stay in the .part file and finish()
+        can be called again."""
         if self._done:
             raise ValueError("sequence already finished")
-        if self.shape is None:
+        if self.frames == 0:
             raise ValueError("no frames added")
-        self._done = True
-        out, n = C.POINTER(C.c_uint8)(), C.c_size_t()
-        enc, self._enc = self._enc, C.c_void_p()
-        _check(_lib.scx_seq_encoder_finish(enc, C.byref(out), C.byref(n)))
-        data = _take(out, n.value)
-        if self.path is not None:
-            Path(self.path).write_bytes(data)
+        if self._part is None:
+            self._done = True
+            out, n = C.POINTER(C.c_uint8)(), C.c_size_t()
+            enc, self._enc = self._enc, C.c_void_p()
+            _check(_lib.scx_seq_encoder_finish(enc, C.byref(out), C.byref(n)))
+            return _take(out, n.value)
+        self._keep = True
+        self._part.seek(0)
+        coded, _ = _part_frames(self._part.readall()[:self._ends[-1]])  # one read() stops at 2 GB
+        if len(coded) != len(self._ends):
+            raise ScxError(f"{self._part.name} was changed: {len(coded)} of {len(self._ends)} frames are left")
+        data = _sequence(coded, self.key_interval)
+        del coded
+        if self.group:
+            with SequenceReader(data, max_pixels=None) as r, SequenceWriter(group=self.group, **self._args) as g:
+                for frame in r:
+                    g.add(frame)
+                data = g.finish()
+        _write_file(self._target, data, self._part.name[:-4] + "tmp")
+        self._keep = False
+        self._close()
         return data
 
+    @_one_at_a_time
     def close(self) -> None:
-        """Discard without writing."""
+        """Discard without writing (after a finish() that failed, the .part file stays)."""
+        self._close()
+
+    def _close(self) -> None:
         self._done = True
-        if self._enc:
-            _lib.scx_seq_encoder_free(self._enc)
-            self._enc = C.c_void_p()
+        old, self._enc = self._enc, C.c_void_p()  # an exception may come after any line: never free twice
+        if old:
+            _lib.scx_seq_encoder_free(old)
+        if self._live is not None:
+            self._live.close()
+        if self._part is not None:
+            self._part.close()
+            if not self._keep:
+                try:
+                    os.unlink(self._part.name)
+                except OSError:
+                    pass  # gone, or held by another program
+            self._part = None
 
     def __enter__(self):
         return self
 
-    def __exit__(self, exc_type, *_):
-        if exc_type is None and not self._done and self.shape is not None:
+    def __exit__(self, *_):
+        if self.frames and not self._done:
             self.finish()
         else:
             self.close()
 
     def __del__(self):
         try:
+            self._keep = self.frames > 0  # neither finished nor discarded
             self.close()
         except Exception:
             pass
@@ -264,9 +425,12 @@ class SequenceReader:
     new arrays. max_pixels limits what is decoded at once: a frame, or a group."""
 
     def __init__(self, source: Union[bytes, bytearray, memoryview, str, os.PathLike], threads: int = 1, max_pixels: Optional[int] = 1 << 28):
+        self._lock, self._busy = threading.RLock(), False  # a decoder is for one thread at a time
         data = Path(source).read_bytes() if isinstance(source, (str, os.PathLike)) else source
         self._data, p = _buf(data)  # kept alive: the decoder reads from it
         self._dec = C.c_void_p()
+        if self._data[:4] == _PART:
+            raise ScxError("the .part file of a SequenceWriter that did not finish: scx.recover() makes a sequence of it")
         n, w, h, c = C.c_uint32(), C.c_uint32(), C.c_uint32(), C.c_uint32()
         _check(_lib.scx_seq_decoder_new(p, len(self._data), max(1, threads), C.byref(self._dec), C.byref(n), C.byref(w), C.byref(h), C.byref(c)))
         self._n, self._dims = n.value, (w.value, h.value, c.value)
@@ -289,6 +453,7 @@ class SequenceReader:
         w, h, c = self._dims
         return _copy_out(p, n.value, w, h, c)
 
+    @_one_at_a_time
     def __getitem__(self, k: int) -> np.ndarray:
         if not isinstance(k, (int, np.integer)):
             raise TypeError("frame index must be an integer")
@@ -305,10 +470,11 @@ class SequenceReader:
         for k in range(self._n):
             yield self[k]
 
+    @_one_at_a_time
     def close(self) -> None:
-        if self._dec:
-            _lib.scx_seq_decoder_free(self._dec)
-            self._dec = C.c_void_p()
+        old, self._dec = self._dec, C.c_void_p()
+        if old:
+            _lib.scx_seq_decoder_free(old)
 
     def __enter__(self):
         return self
@@ -332,12 +498,14 @@ class StreamEncoder:
     def __init__(self, key_interval: int = 60, level: int = 5, threads: int = 1, photo: bool = True):
         if key_interval < 1:
             raise ValueError("key_interval must be >= 1")
+        self._lock, self._busy = threading.RLock(), False
         self.key_interval = key_interval
         self._opt = _options(level, threads, photo)
         self._enc = C.c_void_p()
         self.shape: Optional[tuple] = None
         self.last_was_key = False
 
+    @_one_at_a_time
     def encode(self, img, key: bool = False) -> bytes:
         a, w, h, ch, stride = _pixels(img)
         if self.shape is None:
@@ -350,10 +518,11 @@ class StreamEncoder:
         self.last_was_key = bool(k.value)
         return C.string_at(p, n.value)
 
+    @_one_at_a_time
     def close(self) -> None:
-        if self._enc:
-            _lib.scx_stream_encoder_free(self._enc)
-            self._enc = C.c_void_p()
+        old, self._enc = self._enc, C.c_void_p()
+        if old:
+            _lib.scx_stream_encoder_free(old)
 
     def __enter__(self):
         return self
