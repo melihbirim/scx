@@ -1833,8 +1833,7 @@ fn decode_body(data: &[u8], reference: Option<&[u8]>, ctx: Option<&FrameCtx>, th
     }
     let all_ph: Vec<usize> = (0..ntiles).filter(|&t| photo_tile(t)).collect();
     let ph_list: Vec<usize> = if fast { vec![] } else { all_ph.clone() };
-    let ph_flat = if ph_list.is_empty() { None } else { Some(rans::FlatTables::new(&t_ph, PH_SCALE)?) };
-    drop(t_ph);
+    let mut ph_flat = if ph_list.is_empty() { None } else { Some(rans::FlatTables::new(&t_ph, PH_SCALE)?) };
     let mut ph_streams = Vec::with_capacity(ph_list.len());
     for &t in &ph_list {
         let g0 = r.pos;
@@ -1888,8 +1887,7 @@ fn decode_body(data: &[u8], reference: Option<&[u8]>, ctx: Option<&FrameCtx>, th
                 return Err("corrupt photo tile".into());
             }
         }
-        let ok: Vec<bool> = par_map(ph_list.len(), threads, |k| {
-            let ft = ph_flat.as_ref().unwrap();
+        let tile = |k: usize, ft: &rans::FlatTables| {
             let rect = &rect(ph_list[k]);
             let st = &ph_streams[k];
             let mut dec = rans::MultiDecoder::<3>::new(st[0]);
@@ -1898,10 +1896,14 @@ fn decode_body(data: &[u8], reference: Option<&[u8]>, ctx: Option<&FrameCtx>, th
             photo::decode_tile(rect.tw, rect.th, nch, &mut dec, ft, &mut raw, |y, row| {
                 out.write(((rect.y0 + y) * w + rect.x0) * pw, rgb_to_pw(row, pw, &mut tmp));
             });
-            !(dec.overrun || raw.iter().any(|r| r.overrun))
-        });
-        if ok.iter().any(|&g| !g) {
-            return Err("corrupt photo tile".into());
+            dec.at_end() && !raw.iter().any(|r| r.overrun)
+        };
+        if let Some(ft) = &mut ph_flat {
+            let ok = par_map(ph_list.len(), threads, |k| tile(k, ft));
+            // the streams passed their checksums, so the tables may be ones that a version before 0.3.1 wrote wrong
+            if ok.contains(&false) && !repair_tables(&t_ph, ft, &ok, |k, ft| (tile(k, ft), rect(ph_list[k]).tw * rect(ph_list[k]).th)) {
+                return Err("corrupt photo tile".into());
+            }
         }
         for &t in &all_ph {
             mask.set_rect(w, &rect(t));
@@ -1924,6 +1926,41 @@ fn decode_body(data: &[u8], reference: Option<&[u8]>, ctx: Option<&FrameCtx>, th
     let [s0, s1] = t_s;
     let ctx = FrameCtx { pal: next_dict(pal.iter().map(|e| u32::from_le_bytes(*e)), prev), tabs: vec![s0, s1, t_d, t_dy, t_dx] };
     Ok((Image { width: w, height: h, channels: pw, data }, r.pos, ctx))
+}
+
+/// Pixels that `repair_tables` may decode before it gives up: bounds the time a corrupt file can take.
+const REPAIR_PX: usize = 1 << 26;
+
+/// Find the photo tables that a version before 0.3.1 wrote wrong (`Table::before_0_3_1`), and put the right ones in
+/// `ft`. `ok` = tiles that decode already; `tile(k, ft)` decodes tile k in place and returns (it is right, its pixels).
+/// Each other tile gets the fewest changes that make it decode. So a change is one that this tile needs, and the
+/// tiles that decoded without it do not use what it changes.
+fn repair_tables(tabs: &[Table], ft: &mut rans::FlatTables, ok: &[bool], tile: impl Fn(usize, &rans::FlatTables) -> (bool, usize)) -> bool {
+    let mut alt: Vec<(usize, Table)> = tabs.iter().enumerate().flat_map(|(ti, t)| t.before_0_3_1().into_iter().map(move |a| (ti, a))).collect();
+    let mut left = REPAIR_PX;
+    for k in (0..ok.len()).filter(|&k| !ok[k]) {
+        // damaged files have 1 to 4 such tables; every set of them is tried, the small ones first
+        let mut sets: Vec<u32> = (0..1 << alt.len().min(12)).collect();
+        sets.sort_by_key(|s| s.count_ones());
+        let found = sets.into_iter().find(|set| {
+            if left == 0 {
+                return false;
+            }
+            for (ti, _) in &alt {
+                ft.set(*ti, &tabs[*ti]);
+            }
+            for (_, (ti, t)) in alt.iter().enumerate().filter(|(i, _)| set >> i & 1 == 1) {
+                ft.set(*ti, t);
+            }
+            let (good, px) = tile(k, ft);
+            left = left.saturating_sub(px.max(1 << 14)); // a try on a tiny tile still costs its tables
+            good
+        });
+        let Some(set) = found else { return false };
+        let done: Vec<usize> = (0..alt.len()).filter(|i| set >> i & 1 == 1).map(|i| alt[i].0).collect();
+        alt.retain(|a| !done.contains(&a.0)); // a changed table stays changed
+    }
+    true
 }
 
 struct LzRun<'a> {
