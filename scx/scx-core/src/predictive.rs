@@ -4,10 +4,110 @@ use super::{
     bits::{
         hash32, hybrid_decode, hybrid_encode, hybrid_extra_bits, BitReader, BitWriter, ByteReader,
     },
-    key, match_len,
+    key,
     rans::{self, FlatTables, MultiDecoder, MultiEncoder, Table},
     Image, Stats,
 };
+
+// A packed block or independently allocated RGB frames. Offsets are in pixels.
+trait Pixels: Copy {
+    fn tail(&self, i: usize) -> &[u8];
+    fn count(self) -> usize;
+    #[inline(always)]
+    fn pixel(self, i: usize) -> u32 {
+        key::<3>(self.tail(i), 0)
+    }
+    #[inline(always)]
+    fn word(self, i: usize) -> u64 {
+        let a = self.tail(i);
+        if a.len() >= 8 {
+            return u64::from_le_bytes(a[..8].try_into().unwrap());
+        }
+        let mut x = [0u8; 8];
+        x[..a.len()].copy_from_slice(a);
+        x[a.len()..].copy_from_slice(&self.tail(i + a.len() / 3)[..8 - a.len()]);
+        u64::from_le_bytes(x)
+    }
+    #[inline]
+    fn equal(self, mut i: usize, mut j: usize, mut n: usize) -> bool {
+        while n > 0 {
+            let (a, b) = (self.tail(i), self.tail(j));
+            let m = n.min(a.len().min(b.len()) / 3);
+            if a[..3 * m] != b[..3 * m] {
+                return false;
+            }
+            i += m;
+            j += m;
+            n -= m;
+        }
+        true
+    }
+    #[inline]
+    fn span(self, i: usize, d: usize, limit: usize) -> usize {
+        let mut k = 0;
+        while k < limit {
+            let (a, b) = (self.tail(i + k), self.tail(i + k - d));
+            let n = (3 * (limit - k)).min(a.len()).min(b.len());
+            let mut t = 0;
+            while t + 8 <= n {
+                let x = u64::from_le_bytes(a[t..t + 8].try_into().unwrap())
+                    ^ u64::from_le_bytes(b[t..t + 8].try_into().unwrap());
+                if x != 0 {
+                    return k + (t + x.trailing_zeros() as usize / 8) / 3;
+                }
+                t += 8;
+                if t == 96 {
+                    while t + 1536 <= n && a[t..t + 1536] == b[t..t + 1536] {
+                        t += 1536;
+                    }
+                }
+            }
+            while t < n && a[t] == b[t] {
+                t += 1;
+            }
+            k += t / 3;
+            if t < n {
+                break;
+            }
+        }
+        k
+    }
+}
+impl Pixels for &[u8] {
+    fn tail(&self, i: usize) -> &[u8] {
+        &self[3 * i..]
+    }
+    fn count(self) -> usize {
+        self.len() / 3
+    }
+}
+#[derive(Clone, Copy)]
+struct Frames<'a> {
+    planes: &'a [&'a [u8]],
+    stride: usize,
+}
+impl Pixels for Frames<'_> {
+    #[inline(always)]
+    fn tail(&self, i: usize) -> &[u8] {
+        &self.planes[i / self.stride][3 * (i % self.stride)..]
+    }
+    fn count(self) -> usize {
+        self.planes.len() * self.stride
+    }
+}
+pub(super) fn batch(planes: &[&[u8]], w: usize, rows: usize) -> Option<Vec<u8>> {
+    let p = Frames {
+        planes,
+        stride: w * rows,
+    };
+    let height = rows * planes.len();
+    let (data, _) = encode_pixels(p, w, height, rows)?;
+    if dims(&data).ok()? != (w, height, rows) {
+        return None;
+    }
+    reconstruct::<true>(&data, p).ok()?;
+    Some(data)
+}
 const LIMIT: usize = 32 << 20;
 const NT: usize = 192;
 const SCALE: u32 = 11;
@@ -104,8 +204,8 @@ fn unzig(x: usize) -> i32 {
 struct Near(u32, u32, u32);
 impl Near {
     #[inline(always)]
-    fn read(p: &[u8], i: usize, w: usize) -> Self {
-        let at = |d| if i >= d { key::<3>(p, i - d) } else { 0 };
+    fn read(p: impl Pixels, i: usize, w: usize) -> Self {
+        let at = |d| if i >= d { p.pixel(i - d) } else { 0 };
         Self(at(1), at(w), at(w + 1))
     }
     #[inline(always)]
@@ -205,8 +305,8 @@ impl History {
 }
 type Slots = [[u32; 4]];
 #[inline(always)]
-fn insert(index: &mut Slots, p: &[u8], i: usize) -> [u32; 4] {
-    let x = u64::from_le_bytes(p[3 * i..3 * i + 8].try_into().unwrap());
+fn insert(index: &mut Slots, p: impl Pixels, i: usize) -> [u32; 4] {
+    let x = p.word(i);
     let k = ((x ^ (x >> 31)).wrapping_mul(0x9e3779b97f4a7c15) >> 47) as usize;
     let old = index[k];
     index[k] = [i as u32 + 1, old[0], old[1], old[2]];
@@ -216,26 +316,18 @@ fn insert(index: &mut Slots, p: &[u8], i: usize) -> [u32; 4] {
 #[inline]
 fn choose(
     index: &mut Slots,
-    p: &[u8],
+    p: impl Pixels,
     i: usize,
     w: usize,
     frame: usize,
     h: &History,
     nb: Near,
 ) -> (usize, usize, usize, usize) {
-    let n = p.len() / 3;
-    // Let the platform byte comparator scan long unchanged spans.
-    let len = |d: usize| {
-        let stop = n.min(i + 65535);
-        let mut at = i;
-        while at + 512 <= stop && p[3 * at..3 * (at + 512)] == p[3 * (at - d)..3 * (at + 512 - d)] {
-            at += 512;
-        }
-        at - i + match_len::<3>(p, at, at - d, stop)
-    };
-    let prefix = |d| p[i * 3..i * 3 + 8] == p[(i - d) * 3..(i - d) * 3 + 8];
+    let n = p.count();
+    let len = |d| p.span(i, d, (n - i).min(65535));
+    let prefix = |d| p.word(i) == p.word(i - d);
     let mut a = (0, 0, 0, 0);
-    if i >= frame {
+    if i >= frame && i + 4 <= n && prefix(frame) {
         let l = len(frame);
         if l >= 4 {
             a = (l, frame, 5, 0);
@@ -244,7 +336,7 @@ fn choose(
             }
         }
     }
-    let v = key::<3>(p, i);
+    let v = p.pixel(i);
     if i > 0 && v == nb.0 {
         let l = len(1);
         if l >= a.0 {
@@ -260,20 +352,39 @@ fn choose(
     if a.0 >= 96 || i + 3 > n {
         return a;
     }
-    let d = h.recent[0];
-    if d > 0 && prefix(d) {
+    // Scrolling and repeated UI elements often alternate offsets. Spend
+    // extra probes only where the row and previous frame explain little.
+    let probes = if a.0 < 4 && i >= frame { 4 } else { 1 };
+    for (rank, &d) in h.recent[..probes].iter().enumerate() {
+        if d == 0 {
+            break;
+        }
+        if !prefix(d) {
+            continue;
+        }
         let l = len(d);
         if l >= 4 && l > a.0 {
-            a = (l, d, 7, 0);
+            a = (l, d, 7, rank);
+            if l >= 48 {
+                return a;
+            }
+            break;
         }
     }
     if i >= 2 * frame && a.0 < 96 {
-        for d in [h.older, 2 * frame] {
+        for d in [
+            h.older,
+            if h.older == 2 * frame {
+                3 * frame
+            } else {
+                2 * frame
+            },
+        ] {
             if d > 0
                 && d <= i
                 && i + a.0 + 3 < n
                 && prefix(d)
-                && key::<3>(p, i + a.0 + 3) == key::<3>(p, i + a.0 + 3 - d)
+                && p.pixel(i + a.0 + 3) == p.pixel(i + a.0 + 3 - d)
             {
                 let l = len(d);
                 if l >= 6 && l > a.0 + 2 {
@@ -300,6 +411,10 @@ fn choose(
         if d == a.1 || d == 1 || d == w || d == frame || !prefix(d) {
             continue;
         }
+        // A candidate must improve the current span.
+        if i + a.0 >= n || (a.0 >= 4 && p.pixel(i + a.0) != p.pixel(i + a.0 - d)) {
+            continue;
+        }
         let l = len(d);
         if l < 4 || l <= a.0 {
             continue;
@@ -320,6 +435,9 @@ fn choose(
     a
 }
 pub(super) fn encode(p: &[u8], w: usize, height: usize, rows: usize) -> Option<(Vec<u8>, Stats)> {
+    encode_pixels(p, w, height, rows)
+}
+fn encode_pixels(p: impl Pixels, w: usize, height: usize, rows: usize) -> Option<(Vec<u8>, Stats)> {
     let mut out = Write {
         syms: Vec::new(),
         counts: vec![[0; 64]; NT],
@@ -340,7 +458,7 @@ pub(super) fn encode(p: &[u8], w: usize, height: usize, rows: usize) -> Option<(
         out.put(nb.ctx(last), t);
         last = label(t);
         if t == 0 {
-            let v = key::<3>(p, i);
+            let v = p.pixel(i);
             let (pr, c) = nb.pred::<1>(0, 0);
             let eg = zig(wrap(g(v) - pr));
             out.put(c, eg);
@@ -394,9 +512,9 @@ pub(super) fn verify(data: &[u8], expected: &[u8], w: usize, h: usize) -> Result
     reconstruct::<true>(data, expected).map(|_| ())
 }
 pub(super) fn decode(data: &[u8]) -> Result<Image, String> {
-    reconstruct::<false>(data, &[])
+    reconstruct::<false>(data, &[][..])
 }
-fn reconstruct<const CHECK: bool>(data: &[u8], expected: &[u8]) -> Result<Image, String> {
+fn reconstruct<const CHECK: bool>(data: &[u8], expected: impl Pixels) -> Result<Image, String> {
     let (w, height, rows) = dims(data)?;
     let n = w * height;
     let frame = w * rows;
@@ -437,7 +555,11 @@ fn reconstruct<const CHECK: bool>(data: &[u8], expected: &[u8]) -> Result<Image,
     let mut i = 0;
     let mut last = 0;
     while i < n {
-        let nb = Near::read(if CHECK { expected } else { &p }, i, w);
+        let nb = if CHECK {
+            Near::read(expected, i, w)
+        } else {
+            Near::read(p.as_slice(), i, w)
+        };
         let t = s.get(nb.ctx(last));
         last = label(t);
         if t == 0 {
@@ -454,7 +576,7 @@ fn reconstruct<const CHECK: bool>(data: &[u8], expected: &[u8]) -> Result<Image,
             }
             let rgb = [red, green, (green as i32 + pr + unzig(eb)) as u8];
             if CHECK {
-                if expected[3 * i..3 * i + 3] != rgb {
+                if expected.tail(i)[..3] != rgb {
                     return Err("literal mismatch".into());
                 }
             } else {
@@ -491,7 +613,7 @@ fn reconstruct<const CHECK: bool>(data: &[u8], expected: &[u8]) -> Result<Image,
             if CHECK {
                 // Prefix [0,i) is verified. Equality at distance d proves
                 // the next l pixels by induction, including overlapping runs.
-                if expected[3 * i..3 * (i + l)] != expected[3 * (i - d)..3 * (i + l - d)] {
+                if !expected.equal(i, i - d, l) {
                     return Err("copy mismatch".into());
                 }
             } else {
@@ -499,6 +621,11 @@ fn reconstruct<const CHECK: bool>(data: &[u8], expected: &[u8]) -> Result<Image,
                 // the source span for an overlapping periodic copy.
                 let start = 3 * (i - d);
                 let end = 3 * (i + l);
+                if l <= d {
+                    p.extend_from_within(start..start + 3 * l);
+                } else if d == 1 && p[start] == p[start + 1] && p[start] == p[start + 2] {
+                    p.resize(end, p[start]);
+                }
                 while p.len() < end {
                     let take = (end - p.len()).min(p.len() - start);
                     p.extend_from_within(start..start + take);

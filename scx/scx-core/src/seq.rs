@@ -95,6 +95,37 @@ impl SeqEncoder {
         Ok(e)
     }
 
+    /// Encode equally sized packed RGB frames without staging a tall image.
+    pub fn rgb_batch(
+        w: usize,
+        h: usize,
+        group: usize,
+        opt: &Options,
+        frames: &[&[u8]],
+    ) -> Result<Vec<u8>, String> {
+        let mut e = Self::grouped(w, h, 3, group, opt)?;
+        if frames.is_empty()
+            || frames.len() > u32::MAX as usize
+            || frames.iter().any(|f| f.len() != w * h * 3)
+        {
+            return Err("invalid RGB batch".into());
+        }
+        for chunk in frames.chunks(e.group) {
+            #[cfg(feature = "predictive-history")]
+            if opt.depth > 0 && opt.photo && w >= 32 && h >= 32 && chunk.len() > 1 {
+                if let Some(data) = crate::predictive::batch(chunk, w, h) {
+                    e.coded.push(data);
+                    e.n += chunk.len();
+                    continue;
+                }
+            }
+            for frame in chunk {
+                e.add(frame)?;
+            }
+        }
+        Ok(e.finish())
+    }
+
     fn flush(&mut self) {
         let rows = self.pending.len() / (self.s.w * self.s.ch);
         self.coded.push(encode_checked(&self.pending, None, None, self.s.w, rows, self.s.ch, &self.s.opt).0);
@@ -112,6 +143,11 @@ impl SeqEncoder {
                 return Err("frame size does not match the stream".into());
             }
             self.pending.truncate(self.n % self.group * px.len()); // without a frame that was refused
+            // Reserve virtual space once on large groups. Fall back to
+            // incremental growth on constrained address spaces.
+            if self.pending.capacity() == 0 && self.group > 1 {
+                let _ = self.pending.try_reserve_exact(self.group * px.len());
+            }
             self.pending.extend_from_slice(px);
             let full = self.pending.len() == self.group * px.len();
             if full {
@@ -294,6 +330,17 @@ impl<'a> SeqDecoder<'a> {
         let (w, h, ch) = self.dims;
         let px = &self.block.as_ref().unwrap().1[k * w * h * ch..(k + 1) * w * h * ch];
         Ok(px)
+    }
+
+    /// Transfer an aligned group to the caller. Subsequent indexed reads
+    /// decode afresh, so caller mutations never enter the reader cache.
+    pub fn take_group(&mut self, k: usize) -> Result<Vec<u8>, String> {
+        if self.ix.group == 0 || k >= self.len() || k % self.ix.group != 0 {
+            return Err("expected a group boundary".into());
+        }
+        self.group_bytes(k)?;
+        self.pos = self.len().min(k + self.ix.group);
+        Ok(self.block.take().unwrap().1)
     }
 
     /// Borrow a packed frame without copying it out of a decoded group.

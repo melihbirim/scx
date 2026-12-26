@@ -35,7 +35,7 @@ from typing import Iterator, Optional, Union
 
 import numpy as np
 
-__all__ = ["encode", "decode", "info", "encode_webp", "SequenceWriter", "SequenceReader", "StreamEncoder", "recover", "ScxError"]
+__all__ = ["encode", "encode_rgb_batch", "decode", "info", "encode_webp", "SequenceWriter", "SequenceReader", "StreamEncoder", "recover", "ScxError"]
 __version__ = "0.4.0"
 
 _OK, _ERR_ARG, _ERR_CORRUPT, _ERR_INTERNAL, _END = 0, 1, 2, 3, 4
@@ -67,6 +67,8 @@ def _load() -> C.CDLL:
         "scx_seq_decoder_new": (C.c_int, [u8p, C.c_size_t, C.c_uint32, C.POINTER(C.c_void_p), u32p, u32p, u32p, u32p]),
         "scx_seq_decoder_next": (C.c_int, [C.c_void_p, cu8pp, szp]),
         "scx_seq_decoder_frame": (C.c_int, [C.c_void_p, C.c_uint32, cu8pp, szp]),
+        "scx_seq_decoder_take_group": (C.c_int, [C.c_void_p, C.c_uint32, u8pp, szp]),
+        "scx_rgb_batch": (C.c_int, [cu8pp, C.c_uint32, C.c_uint32, C.c_uint32, C.c_uint32, C.POINTER(_Options), u8pp, szp]),
         "scx_seq_decoder_free": (None, [C.c_void_p]),
         "scx_stream_encoder_new": (C.c_int, [C.c_uint32, C.c_uint32, C.c_uint32, C.c_uint32, C.POINTER(_Options), C.POINTER(C.c_void_p)]),
         "scx_stream_encoder_encode": (C.c_int, [C.c_void_p, u8p, C.c_size_t, C.c_int, cu8pp, szp, C.POINTER(C.c_int)]),
@@ -418,6 +420,25 @@ class SequenceWriter:
             pass
 
 
+def encode_rgb_batch(frames, *, group=60, level=5, threads=1, photo=True) -> bytes:
+    """Encode equal-size RGB frames. Keep all inputs unchanged until return.
+    Noncontiguous arrays are packed. Use SequenceWriter for streaming."""
+    arrays = []
+    for frame in frames:
+        a, w, h, ch, _ = _pixels(frame)
+        if ch != 3 or (arrays and arrays[0].shape != a.shape):
+            raise ValueError("expected equal-sized RGB frames")
+        arrays.append(np.ascontiguousarray(a))
+    if not 0 < len(arrays) < 2**32 or not 0 < group < 2**32:
+        raise ValueError("expected a nonempty batch and positive uint32 group")
+    pointers = (C.POINTER(C.c_uint8) * len(arrays))(*map(_ptr, arrays))
+    opt = _options(level, threads, photo)
+    out, size = C.POINTER(C.c_uint8)(), C.c_size_t()
+    _check(_lib.scx_rgb_batch(pointers, len(arrays), w, h, group, C.byref(opt),
+                              C.byref(out), C.byref(size)))
+    return _take(out, size.value)
+
+
 class SequenceReader:
     """Frames of an SCXQ sequence (bytes or a file path). r[k] decodes frame k (from the nearest
     key frame, or on from the last frame read when that is closer); iterating decodes in order.
@@ -463,6 +484,31 @@ class SequenceReader:
             raise IndexError("frame index out of range")
         p, n = C.POINTER(C.c_uint8)(), C.c_size_t()
         return self._get(_lib.scx_seq_decoder_frame(self._dec, int(k), C.byref(p), C.byref(n)), p, n)
+
+    @_one_at_a_time
+    def _take_group(self, k, count):
+        import weakref
+        p, n = C.POINTER(C.c_uint8)(), C.c_size_t()
+        _check(_lib.scx_seq_decoder_take_group(self._dec, k, C.byref(p), C.byref(n)))
+        try:
+            if n.value != count * np.prod(self.shape):
+                raise ScxError("group size mismatch")
+            owner = (C.c_uint8 * n.value).from_address(C.addressof(p.contents))
+        except BaseException:
+            _lib.scx_free(p, n.value)
+            raise
+        weakref.finalize(owner, _lib.scx_free, p, n.value)
+        return np.frombuffer(owner, dtype=np.uint8).reshape((count,) + self.shape)
+
+    def iter_grouped(self) -> Iterator[np.ndarray]:
+        """Iterate without a second pixel copy. Keeping one frame retains
+        its group. Use ordinary iteration for sparse retention."""
+        if bytes(self._data[:4]) != b"SCXG" or not self._n:
+            yield from self
+            return
+        size = int.from_bytes(self._data[8:12], "little")
+        for k in range(0, self._n, size):
+            yield from self._take_group(k, min(size, self._n - k))
 
     def __iter__(self) -> Iterator[np.ndarray]:
         # r[k] after r[k - 1] continues from it, so this decodes each frame once, and a lookup of

@@ -27,6 +27,10 @@ typedef struct ScxEncodeOptions {
 } ScxEncodeOptions;
 
 ScxEncodeOptions scx_encode_options_default(void);
+/* Borrow count immutable packed RGB buffers until return. Free output with scx_free. */
+int scx_rgb_batch(const uint8_t *const *frames, uint32_t count, uint32_t width,
+                  uint32_t height, uint32_t group, const ScxEncodeOptions *opt,
+                  uint8_t **out, size_t *len);
 
 /* Encode 8-bit pixels: channels = 1 gray, 2 gray+alpha, 3 RGB, 4 RGBA (interleaved),
    rows `stride` bytes apart (stride >= channels*width). opt may be NULL.
@@ -97,6 +101,9 @@ int scx_seq_decoder_next(ScxSeqDecoder *dec, const uint8_t **px, size_t *px_len)
 /* Frame k (0-based): decodes from the nearest earlier key frame, or on from the current frame
    when that is closer. *px as for scx_seq_decoder_next. */
 int scx_seq_decoder_frame(ScxSeqDecoder *dec, uint32_t k, const uint8_t **px, size_t *px_len);
+/* SCXG only. k must start a group. Caller owns packed pixels until
+   scx_free(*px, *px_len). Invalidates earlier borrowed frame pointers. */
+int scx_seq_decoder_take_group(ScxSeqDecoder *dec, uint32_t k, uint8_t **px, size_t *px_len);
 
 /* NULL is ignored. */
 void scx_seq_decoder_free(ScxSeqDecoder *dec);

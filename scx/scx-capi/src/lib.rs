@@ -274,6 +274,55 @@ pub unsafe extern "C" fn scx_seq_encoder_new(width: u32, height: u32, channels: 
     })
 }
 
+/// Encode a borrowed array of packed RGB frames.
+///
+/// # Safety
+/// Each of count valid pointers must address width*height*3 immutable
+/// bytes until return. Options null or valid. Output pointers writable.
+#[no_mangle]
+pub unsafe extern "C" fn scx_rgb_batch(
+    frames: *const *const u8,
+    count: u32,
+    width: u32,
+    height: u32,
+    group: u32,
+    opt: *const ScxEncodeOptions,
+    out: *mut *mut u8,
+    len: *mut usize,
+) -> i32 {
+    if frames.is_null() || out.is_null() || len.is_null() || count == 0 || group == 0 {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    guard(SCX_ERR_ARG, || {
+        let (w, h) = (width as usize, height as usize);
+        let size = w
+            .checked_mul(h)
+            .and_then(|n| n.checked_mul(3))
+            .filter(|&n| n > 0 && n <= isize::MAX as usize)
+            .ok_or("invalid dimensions")?;
+        if count as usize > isize::MAX as usize / std::mem::size_of::<*const u8>() {
+            return Err("too many frames".into());
+        }
+        let mut inputs = Vec::new();
+        for &p in std::slice::from_raw_parts(frames, count as usize) {
+            if p.is_null() {
+                return Err("null frame".into());
+            }
+            inputs.push(std::slice::from_raw_parts(p, size));
+        }
+        let data = scx_core::seq::SeqEncoder::rgb_batch(
+            w,
+            h,
+            group as usize,
+            &core_options(opt),
+            &inputs,
+        )?;
+        give(data, out, len);
+        Ok(SCX_OK)
+    })
+}
+
 /// As scx_seq_encoder_new, but in group mode: `group` frames (0 = 60) are held and coded together.
 ///
 /// # Safety
@@ -434,6 +483,27 @@ pub unsafe extern "C" fn scx_seq_decoder_frame(dec: *mut ScxSeqDecoder, k: u32, 
     }
     guard(SCX_ERR_CORRUPT, || {
         lend(d.dec.frame_bytes(Some(k as usize))?.ok_or("frame index out of range")?, px, px_len);
+        Ok(SCX_OK)
+    })
+}
+
+/// Transfer a group starting at frame k. Release the result with scx_free.
+///
+/// # Safety
+/// Valid decoder handle and writable output pointers required.
+#[no_mangle]
+pub unsafe extern "C" fn scx_seq_decoder_take_group(
+    dec: *mut ScxSeqDecoder,
+    k: u32,
+    px: *mut *mut u8,
+    px_len: *mut usize,
+) -> i32 {
+    if dec.is_null() || px.is_null() || px_len.is_null() {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    guard(SCX_ERR_CORRUPT, || {
+        give((*dec).dec.take_group(k as usize)?, px, px_len);
         Ok(SCX_OK)
     })
 }
