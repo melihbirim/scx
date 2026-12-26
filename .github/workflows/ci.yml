@@ -42,7 +42,7 @@ jobs:
       - name: C test, static and dynamic, under valgrind
         working-directory: scx
         run: |
-          sudo apt-get install -y -qq valgrind
+          sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
           gcc -O2 -Wall -Wextra -std=c11 -Iscx-capi/include scx-capi/tests/smoke.c target/release/libscx.a -lpthread -ldl -lm -o smoke_static
           gcc -O2 -Wall -std=c11 -Iscx-capi/include scx-capi/tests/smoke.c -Ltarget/release -lscx -o smoke_dyn
           ./smoke_static

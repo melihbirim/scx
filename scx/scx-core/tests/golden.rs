@@ -1,10 +1,11 @@
 //! Files written by released versions must decode to the same pixels for good.
 //!
 //! `golden/hashes.txt` has an FNV-1a hash of the pixels in each file: `golden/v*` were written by the
-//! released versions, the rest are the fuzz seeds. If this test fails, the decoder can no longer
+//! released versions, the rest are the fuzz seeds. `v0.3.0_bad_table*` have the tables that versions before 0.3.1
+//! wrote wrong (one, and two in one tile), with hashes of the source pixels. If this test fails, the decoder can no longer
 //! read files that people have stored: fix the decoder. Add files and hashes, never replace one.
 
-use scx_core::{decode, decode_frame, seq, Image};
+use scx_core::{decode, decode_frame, decode_unchecked, seq, Image};
 use std::path::Path;
 
 fn add(h: &mut u64, img: &Image) {
@@ -18,7 +19,7 @@ fn add(h: &mut u64, img: &Image) {
 fn stored_files_decode_to_the_same_pixels() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let list = include_str!("golden/hashes.txt");
-    assert_eq!(list.lines().count(), 74);
+    assert_eq!(list.lines().count(), 76);
     let mut bad = Vec::new();
     for (want, name) in list.lines().map(|l| l.split_once(' ').unwrap()) {
         let data = std::fs::read(dir.join(name)).expect(name);
@@ -38,4 +39,16 @@ fn stored_files_decode_to_the_same_pixels() {
         }
     }
     assert!(bad.is_empty(), "files from released versions no longer decode:\n{}", bad.join("\n"));
+}
+
+/// Repairing the tables of old files must not turn a corrupt photo tile into wrong pixels.
+#[test]
+fn a_corrupt_tile_with_a_bad_table_still_fails() {
+    let good = include_bytes!("golden/v0.3.0_bad_table.scx");
+    for at in good.len() / 2..good.len() / 2 + 200 {
+        let mut data = good.to_vec();
+        data[at] ^= 0x10;
+        assert!(decode(&data).is_err(), "byte {at}");
+        assert_eq!(decode_unchecked(&data).err().as_deref(), Some("corrupt photo tile"), "byte {at}, checksums off");
+    }
 }

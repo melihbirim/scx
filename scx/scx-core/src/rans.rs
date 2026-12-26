@@ -208,6 +208,30 @@ impl Table {
         t.finish(slots);
         Ok(t)
     }
+
+    /// The tables this one may stand for if a version before 0.3.1 wrote it; empty for most tables.
+    /// Those versions left out the most frequent symbol instead of the one with the remainder (see `write`) when
+    /// the two were nearly tied. The remainder was then rounded down, and the reader gave the difference to the
+    /// symbol left out. That one is now the only frequency the 8-bit code cannot hold, which tells the difference.
+    pub fn before_0_3_1(&self) -> Vec<Table> {
+        let floor = |f: u32| dequant(quant_floor(f));
+        let Some(top) = self.freq.iter().position(|&f| f > 0 && floor(f) != f) else { return vec![] };
+        let f_top = floor(self.freq[top]);
+        let diff = self.freq[top] - f_top;
+        // rare symbols raised to 1 are all that can push the remainder below a less frequent symbol
+        let ones = self.freq.iter().filter(|&&f| f == 1).count() as u32;
+        let tied = |s: usize| {
+            let rest = self.freq[s] + diff;
+            s != top && self.freq[s] > 0 && floor(rest) == self.freq[s] && rest < f_top && f_top - rest < ones
+        };
+        (0..self.freq.len()).filter(|&s| tied(s)).map(|s| {
+            let mut t = Table { scale: self.scale, freq: self.freq.clone(), ..Table::default() };
+            t.freq[top] = f_top;
+            t.freq[s] += diff;
+            t.finish(false);
+            t
+        }).collect()
+    }
 }
 
 /// rANS encoder. Symbols must be fed in REVERSE decoding order.
@@ -446,6 +470,11 @@ impl<'a, const K: usize> MultiDecoder<'a, K> {
         }
         d
     }
+    /// True if the stream ended where the encoder started: all bytes used, all states back at their first value.
+    /// Decoding with a wrong table does not get there.
+    pub fn at_end(&self) -> bool {
+        !self.overrun && self.pos == self.buf.len() && self.x == [RANS_L; K]
+    }
     #[inline(always)]
     fn byte(&mut self) -> u8 {
         if self.pos < self.buf.len() {
@@ -501,8 +530,7 @@ pub struct FlatTables {
 
 impl FlatTables {
     pub fn new(tables: &[Table], scale: u32) -> Result<Self, String> {
-        let m = 1usize << scale;
-        let mut slots = vec![0u32; tables.len() * m];
+        let mut ft = FlatTables { scale, slots: vec![0u32; tables.len() << scale] };
         for (ti, t) in tables.iter().enumerate() {
             if t.is_empty() {
                 continue; // never referenced by a valid stream; zeros decode as symbol 0, freq 0
@@ -510,13 +538,18 @@ impl FlatTables {
             if t.scale != scale || t.freq.len() > 256 {
                 return Err("flat table precision mismatch".into());
             }
-            for (s, (&st, &f)) in t.start.iter().zip(&t.freq).enumerate() {
-                for k in 0..f {
-                    slots[ti * m + (st + k) as usize] = s as u32 | f << 8 | k << 20;
-                }
+            ft.set(ti, t);
+        }
+        Ok(ft)
+    }
+
+    /// Put `t` (not empty, same precision) in place of table `ti`.
+    pub fn set(&mut self, ti: usize, t: &Table) {
+        for (s, (&st, &f)) in t.start.iter().zip(&t.freq).enumerate() {
+            for k in 0..f {
+                self.slots[(ti << self.scale) + (st + k) as usize] = s as u32 | f << 8 | k << 20;
             }
         }
-        Ok(FlatTables { scale, slots })
     }
 }
 
