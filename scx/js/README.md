@@ -17,7 +17,7 @@ releases wrote. WebP output is standard WebP.
 npm i scx-codec
 ```
 
-**Use 0.3.2 or later.** Versions before 0.3.1 can write an `.scx` or `.scxq` file that nothing can decode,
+**Use 0.3.2 or later.** Versions before 0.3.1 can write an `.scx` or `.scxq` file that only 0.4.1 and later can decode,
 without an error: about 1 in 1,000 desktop screenshots. Good files written by them still read fine.
 Before 0.3.2, the stream decoder can show old pixels after a damaged frame, and `optimize()` can change
 the colors of transparent PNG pixels.

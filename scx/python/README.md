@@ -10,7 +10,7 @@ pip install scx-codec   # Linux x86_64/aarch64, macOS arm64/x86_64, Windows x64
 **Alpha.** The API may change before 1.0. Stored files stay readable: every release reads what earlier
 releases wrote.
 
-**Use 0.3.2 or later.** Versions before 0.3.1 can write an `.scx` or `.scxq` file that nothing can decode,
+**Use 0.3.2 or later.** Versions before 0.3.1 can write an `.scx` or `.scxq` file that only 0.4.1 and later can decode,
 without an error: about 1 in 1,000 desktop screenshots. Good files written by them still read fine.
 `scx pack` before 0.3.2 says "already packed" even when a PNG has changed since. Run it again before you
 delete any PNGs.
