@@ -26,6 +26,8 @@ jobs:
         with:
           workspaces: scx
       - run: cargo test --release
+      - name: Core tests with the experimental writer
+        run: cargo test --release -p scx-core --features predictive-history --target-dir target/history
 
   c-and-python:
     name: C ABI and Python (Linux)
@@ -56,6 +58,11 @@ jobs:
         run: |
           pip install numpy pytest pillow
           SCX_LIBRARY=../target/release/libscx.so PYTHONPATH=. pytest -q tests
+      - name: Python tests with the experimental writer
+        working-directory: scx
+        run: |
+          cargo build --release -p scx-capi --features predictive-history --target-dir target/history
+          cd python && SCX_LIBRARY=../target/history/release/libscx.so PYTHONPATH=. pytest -q tests
 
   wasm:
     name: WebAssembly decoder and encoders (Node)
@@ -73,6 +80,7 @@ jobs:
         run: |
           cargo build --release --target wasm32-unknown-unknown -p scx-wasm
           cargo build --release -p scx-capi
+          cargo build --release -p scx-capi --features predictive-history --target-dir target/history
           cp target/wasm32-unknown-unknown/release/scx_wasm.wasm examples/stream/static/
           ls -l examples/stream/static/scx_wasm.wasm
       - uses: actions/setup-python@v7
@@ -85,9 +93,12 @@ jobs:
         working-directory: scx/examples/stream
         run: |
           pip install numpy
-          mkdir -p /tmp/ref
-          SCX_LIBRARY=../../target/release/libscx.so PYTHONPATH=../../python python test/make_ref.py /tmp/ref
-          node test/wasm_test.mjs /tmp/ref
+          for lib in release history/release; do # the second one writes SCH1 blocks
+            mkdir -p /tmp/ref/$lib
+            SCX_LIBRARY=../../target/$lib/libscx.so PYTHONPATH=../../python python test/make_ref.py /tmp/ref/$lib
+            node test/wasm_test.mjs /tmp/ref/$lib
+          done
+          grep -q SCH1 /tmp/ref/history/release/rgb_group.scxq
       - name: Encode in wasm (WebP and SCX), byte-identical to native
         working-directory: scx/examples/stream
         run: |

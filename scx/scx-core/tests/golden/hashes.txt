@@ -74,3 +74,8 @@ bd362f17ad561561 ../fuzz/seeds_seq/q_c4_k60_l5.scxq
 2f8f8e36bb8bec50 tests/golden/v0.3.3_wide_k60.scxq
 b8b5e6ecdb16dc86 tests/golden/v0.3.0_bad_table.scx
 ab49026ff62288ee tests/golden/v0.3.0_bad_tables.scx
+0aead97e6e45bfc5 ../fuzz/seeds/h_photo_g5.scx
+10e6161d3f31c457 ../fuzz/seeds/h_ui_g4.scx
+289d81519eca89b1 ../fuzz/seeds_seq/h_flat_g3.scxq
+ba3676e14af78c06 ../fuzz/seeds_seq/h_photo_g5.scxq
+918fe5e788eb408b ../fuzz/seeds_seq/h_ui_g4.scxq

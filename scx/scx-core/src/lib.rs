@@ -21,7 +21,6 @@
 pub mod bits;
 mod fastphoto;
 mod photo;
-#[cfg(feature="predictive-history")]
 mod predictive;
 pub mod rans;
 pub mod seq;
@@ -727,7 +726,7 @@ pub fn encode_checked(px: &[u8], reference: Option<&[u8]>, ctx: Option<&(FrameCt
         #[cfg(feature = "predictive-history")]
         // The fault-injection hook mutates a materialized output, so give
         // an armed test the materializing path below.
-        if out.starts_with(b"SCH1") && channels==3 &&
+        if out.starts_with(predictive::MAGIC) && channels==3 &&
             {
                 #[cfg(test)]
                 let inject = tests::SPOIL.get().is_some_and(|n| n > 0);
@@ -1645,8 +1644,9 @@ fn decode_band_ops(mask: &Mask, w: usize, y0: usize, y1: usize, refd: usize, st:
 /// Read width, height and channels from the header without decoding. Check these before
 /// decoding untrusted files: a few hundred bytes can describe a flat 65535 x 65535 image.
 pub fn info(data: &[u8]) -> Result<(usize, usize, usize), String> {
-    #[cfg(feature="predictive-history")]
-    if data.starts_with(b"SCH1") { let (w,h,_)=predictive::dims(data)?; return Ok((w,h,3)); }
+    if data.starts_with(predictive::MAGIC) {
+        return predictive::dims(data).map(|(w, h, _)| (w, h, 3));
+    }
     let mut r = ByteReader::new(data);
     if r.bytes(4)? != MAGIC {
         return Err("not an SCX7 file".into());
@@ -1711,8 +1711,9 @@ fn decode_impl_ref(data: &[u8], reference: Option<&[u8]>, ctx: Option<&FrameCtx>
 
 /// Decode the image; returns it and where the file ends.
 fn decode_body(data: &[u8], reference: Option<&[u8]>, ctx: Option<&FrameCtx>, threads: usize, verify: bool) -> Result<(Image, usize, FrameCtx), String> {
-    #[cfg(feature="predictive-history")]
-    if data.starts_with(b"SCH1") { return Ok((predictive::decode(data)?, data.len(), FrameCtx::default())); }
+    if data.starts_with(predictive::MAGIC) {
+        return Ok((predictive::decode(data, verify)?, data.len(), FrameCtx::default()));
+    }
     let prof = std::env::var_os("SCX_PROF").is_some();
     let mut tp = tick();
     let mut lap = |name: &str| {

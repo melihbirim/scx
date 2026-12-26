@@ -1,3 +1,4 @@
+"""The experimental batch API: only in a library built with the predictive-history feature."""
 import gc
 import unittest
 
@@ -5,6 +6,7 @@ import numpy as np
 import scx
 
 
+@unittest.skipUnless(hasattr(scx, "encode_rgb_batch"), "needs a library built with predictive-history")
 class TestRGBBatch(unittest.TestCase):
     def test_group_lifetime_and_parity(self):
         rng = np.random.default_rng(332)
@@ -31,9 +33,11 @@ class TestRGBBatch(unittest.TestCase):
                     self.assertEqual(len(out), len(frames) - 1)
                     for actual, expected in zip(out, frames[1:]):
                         np.testing.assert_array_equal(actual, expected)
-                    if blob[20:24] == b"SCH1":
+                    at = blob.find(b"SCH1")
+                    self.assertEqual(at > 0, group > 1 and min(w, h) >= 32)
+                    if at > 0:
                         damaged = bytearray(blob)
-                        damaged[45] ^= 1
+                        damaged[at + 25] ^= 1
                         with self.assertRaises(scx.ScxError):
                             with scx.SequenceReader(bytes(damaged)) as reader:
                                 list(reader.iter_grouped())

@@ -1,5 +1,7 @@
-//! Experimental SCH1 RGB blocks for SCX grouped sequences.
-//! The ordinary checked writer decodes every block before accepting it.
+//! SCH1: RGB blocks of a grouped sequence, coded as copies from earlier pixels and predicted literals.
+//! Every build reads them, and must keep reading them (`h_*` in `tests/golden/hashes.txt`). Only a build with the
+//! `predictive-history` feature writes them: a change to what they look like needs a new magic.
+#![cfg_attr(not(feature = "predictive-history"), allow(dead_code))] // the writer
 use super::{
     bits::{
         hash32, hybrid_decode, hybrid_encode, hybrid_extra_bits, BitReader, BitWriter, ByteReader,
@@ -105,15 +107,16 @@ pub(super) fn batch(planes: &[&[u8]], w: usize, rows: usize) -> Option<Vec<u8>> 
     if dims(&data).ok()? != (w, height, rows) {
         return None;
     }
-    reconstruct::<true>(&data, p).ok()?;
+    reconstruct::<true>(&data, p, true).ok()?;
     Some(data)
 }
+pub(super) const MAGIC: &[u8] = b"SCH1";
 const LIMIT: usize = 32 << 20;
 const NT: usize = 192;
 const SCALE: u32 = 11;
 pub(super) fn dims(data: &[u8]) -> Result<(usize, usize, usize), String> {
     let mut r = ByteReader::new(data);
-    if r.bytes(4)? != b"SCH1" {
+    if r.bytes(4)? != MAGIC {
         return Err("wrong history block".into());
     }
     let (w, h, f) = (r.u32()? as usize, r.u32()? as usize, r.u32()? as usize);
@@ -145,7 +148,7 @@ impl Write {
         }
     }
     fn finish(self, w: usize, h: usize, f: usize) -> Vec<u8> {
-        let mut data = b"SCH1".to_vec();
+        let mut data = MAGIC.to_vec();
         for v in [w, h, f] {
             data.extend_from_slice(&(v as u32).to_le_bytes());
         }
@@ -509,17 +512,18 @@ pub(super) fn verify(data: &[u8], expected: &[u8], w: usize, h: usize) -> Result
     if (x, y) != (w, h) || expected.len() != 3 * w * h {
         return Err("verification geometry".into());
     }
-    reconstruct::<true>(data, expected).map(|_| ())
+    reconstruct::<true>(data, expected, true).map(|_| ())
 }
-pub(super) fn decode(data: &[u8]) -> Result<Image, String> {
-    reconstruct::<false>(data, &[][..])
+/// `verify` = false skips the checksum, for fuzzing.
+pub(super) fn decode(data: &[u8], verify: bool) -> Result<Image, String> {
+    reconstruct::<false>(data, &[][..], verify)
 }
-fn reconstruct<const CHECK: bool>(data: &[u8], expected: impl Pixels) -> Result<Image, String> {
+fn reconstruct<const CHECK: bool>(data: &[u8], expected: impl Pixels, verify: bool) -> Result<Image, String> {
     let (w, height, rows) = dims(data)?;
     let n = w * height;
     let frame = w * rows;
-    let payload = &data[..data.len() - 4];
-    if hash32(payload) != u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap()) {
+    let (payload, sum) = data.split_at(data.len() - 4);
+    if hash32(payload) != u32::from_le_bytes(sum.try_into().unwrap()) && verify {
         return Err("history checksum".into());
     }
     let mut rd = ByteReader::new(payload);
@@ -565,16 +569,16 @@ fn reconstruct<const CHECK: bool>(data: &[u8], expected: impl Pixels) -> Result<
         if t == 0 {
             let (pr, c) = nb.pred::<1>(0, 0);
             let eg = s.get(c);
-            let green = (pr + unzig(eg)) as u8;
+            let green = pr.wrapping_add(unzig(eg)) as u8;
             let (pr, c) = nb.pred::<0>(eg, 0);
             let er = s.get(c);
-            let red = (green as i32 + pr + unzig(er)) as u8;
+            let red = (green as i32 + pr).wrapping_add(unzig(er)) as u8;
             let (pr, c) = nb.pred::<2>(eg, er);
             let eb = s.get(c);
             if (eg | er | eb) > 255 {
                 return Err("invalid residual".into());
             }
-            let rgb = [red, green, (green as i32 + pr + unzig(eb)) as u8];
+            let rgb = [red, green, (green as i32 + pr).wrapping_add(unzig(eb)) as u8];
             if CHECK {
                 if expected.tail(i)[..3] != rgb {
                     return Err("literal mismatch".into());
@@ -587,13 +591,13 @@ fn reconstruct<const CHECK: bool>(data: &[u8], expected: impl Pixels) -> Result<
             if t > 8 {
                 return Err("invalid copy".into());
             }
-            let l = if t < 3 { 1 } else { s.get(48 + t) + 2 };
+            let l = if t < 3 { 1 } else { s.get(48 + t).saturating_add(2) };
             let r = if t == 6 || t == 7 { s.get(43 + t) } else { 0 };
             let d = match t {
                 1 | 3 => 1,
                 2 | 4 => w,
                 5 => frame,
-                6 if r + 2 <= i / frame => (r + 2) * frame,
+                6 if r.saturating_add(2) <= i / frame => (r + 2) * frame,
                 7 if r < 12 => h.recent[r],
                 8 => {
                     let y = s.get(57);
@@ -637,6 +641,9 @@ fn reconstruct<const CHECK: bool>(data: &[u8], expected: impl Pixels) -> Result<
             return Err("damaged entropy stream".into());
         }
     }
+    if !s.codes.at_end() {
+        return Err("damaged entropy stream".into());
+    }
     Ok(Image {
         width: w,
         height,
@@ -645,6 +652,7 @@ fn reconstruct<const CHECK: bool>(data: &[u8], expected: impl Pixels) -> Result<
     })
 }
 
+#[cfg(all(test, feature = "predictive-history"))]
 #[test]
 fn check_each_kind_of_pixel() {
     let mut rgb = vec![0u8; 64 * 64 * 3];
@@ -659,5 +667,5 @@ fn check_each_kind_of_pixel() {
         assert!(verify(&bytes, &group, 64, 256).is_err());
         group[i] ^= 1;
     }
-    assert_eq!(decode(&bytes).unwrap().data, group);
+    assert_eq!(decode(&bytes, true).unwrap().data, group);
 }

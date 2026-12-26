@@ -143,11 +143,6 @@ impl SeqEncoder {
                 return Err("frame size does not match the stream".into());
             }
             self.pending.truncate(self.n % self.group * px.len()); // without a frame that was refused
-            // Reserve virtual space once on large groups. Fall back to
-            // incremental growth on constrained address spaces.
-            if self.pending.capacity() == 0 && self.group > 1 {
-                let _ = self.pending.try_reserve_exact(self.group * px.len());
-            }
             self.pending.extend_from_slice(px);
             let full = self.pending.len() == self.group * px.len();
             if full {

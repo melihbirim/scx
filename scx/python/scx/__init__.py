@@ -35,7 +35,7 @@ from typing import Iterator, Optional, Union
 
 import numpy as np
 
-__all__ = ["encode", "encode_rgb_batch", "decode", "info", "encode_webp", "SequenceWriter", "SequenceReader", "StreamEncoder", "recover", "ScxError"]
+__all__ = ["encode", "decode", "info", "encode_webp", "SequenceWriter", "SequenceReader", "StreamEncoder", "recover", "ScxError"]
 __version__ = "0.4.1"
 
 _OK, _ERR_ARG, _ERR_CORRUPT, _ERR_INTERNAL, _END = 0, 1, 2, 3, 4
@@ -67,13 +67,14 @@ def _load() -> C.CDLL:
         "scx_seq_decoder_new": (C.c_int, [u8p, C.c_size_t, C.c_uint32, C.POINTER(C.c_void_p), u32p, u32p, u32p, u32p]),
         "scx_seq_decoder_next": (C.c_int, [C.c_void_p, cu8pp, szp]),
         "scx_seq_decoder_frame": (C.c_int, [C.c_void_p, C.c_uint32, cu8pp, szp]),
-        "scx_seq_decoder_take_group": (C.c_int, [C.c_void_p, C.c_uint32, u8pp, szp]),
-        "scx_rgb_batch": (C.c_int, [cu8pp, C.c_uint32, C.c_uint32, C.c_uint32, C.c_uint32, C.POINTER(_Options), u8pp, szp]),
         "scx_seq_decoder_free": (None, [C.c_void_p]),
         "scx_stream_encoder_new": (C.c_int, [C.c_uint32, C.c_uint32, C.c_uint32, C.c_uint32, C.POINTER(_Options), C.POINTER(C.c_void_p)]),
         "scx_stream_encoder_encode": (C.c_int, [C.c_void_p, u8p, C.c_size_t, C.c_int, cu8pp, szp, C.POINTER(C.c_int)]),
         "scx_stream_encoder_free": (None, [C.c_void_p]),
     }
+    if hasattr(lib, "scx_rgb_batch"):  # experimental, only in a library built with predictive-history
+        sig["scx_rgb_batch"] = (C.c_int, [cu8pp, C.c_uint32, C.c_uint32, C.c_uint32, C.c_uint32, C.POINTER(_Options), u8pp, szp])
+        sig["scx_seq_decoder_take_group"] = (C.c_int, [C.c_void_p, C.c_uint32, u8pp, szp])
     for fn, (res, args) in sig.items():
         f = getattr(lib, fn)
         f.restype, f.argtypes = res, args
@@ -581,3 +582,7 @@ class StreamEncoder:
             self.close()
         except Exception:
             pass
+
+
+if not hasattr(_lib, "scx_rgb_batch"):  # experimental, only with a library built with predictive-history
+    del encode_rgb_batch, SequenceReader._take_group, SequenceReader.iter_grouped
