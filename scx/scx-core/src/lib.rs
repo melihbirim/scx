@@ -21,6 +21,7 @@
 pub mod bits;
 mod fastphoto;
 mod photo;
+mod predictive;
 pub mod rans;
 pub mod seq;
 
@@ -720,6 +721,22 @@ pub fn encode_checked(px: &[u8], reference: Option<&[u8]>, ctx: Option<&(FrameCt
     let other = |l| Options { photo: false, threads: opt.threads, frame_rows: opt.frame_rows, ..Options::level(l) };
     for (reference, opt) in [(reference, opt), (None, &other(0)), (None, &other(9))] {
         let (out, _, enc) = encode_frame_ctx(px, reference, ctx.map(|c| &c.0), w, h, channels, opt);
+        // Decode and check every residual and every copied byte against
+        // the input. Failure falls through to the full stock verification.
+        #[cfg(feature = "predictive-history")]
+        // The fault-injection hook mutates a materialized output, so give
+        // an armed test the materializing path below.
+        if out.starts_with(predictive::MAGIC) && channels==3 &&
+            {
+                #[cfg(test)]
+                let inject = tests::SPOIL.get().is_some_and(|n| n > 0);
+                #[cfg(not(test))]
+                let inject = false;
+                !inject
+            } &&
+            predictive::verify(&out, px, w, h).is_ok() {
+            return (out, (enc, FrameCtx::default()));
+        }
         let back = decode_frame_ctx(&out, reference, ctx.map(|c| &c.1), opt.threads.max(1));
         #[cfg(test)]
         let back = tests::spoil(back);
@@ -738,6 +755,10 @@ pub fn encode_checked(px: &[u8], reference: Option<&[u8]>, ctx: Option<&(FrameCt
 
 /// pw = bytes (channels) per pixel, 1..4. `rgb` holds `top` reference rows, then the h rows coded.
 fn encode_body(rgb: &[u8], w: usize, h: usize, top: usize, prev: Option<&FrameCtx>, opt: &Options, pw: usize) -> (Vec<u8>, Stats, FrameCtx) {
+    #[cfg(feature="predictive-history")]
+    if top==0 && pw==3 && opt.depth>0 && opt.photo && opt.frame_rows>=32 && opt.frame_rows<h && h%opt.frame_rows==0 && (32..=65535).contains(&w) && h<=65535 && w*h<=1<<28 {
+        if let Some((bytes,stats))=predictive::encode(rgb,w,h,opt.frame_rows) {return (bytes,stats,FrameCtx::default());}
+    }
     encode_body_prof(rgb, w, h, top, prev, opt, pw, std::env::var_os("SCX_PROF").is_some())
 }
 
@@ -1623,6 +1644,9 @@ fn decode_band_ops(mask: &Mask, w: usize, y0: usize, y1: usize, refd: usize, st:
 /// Read width, height and channels from the header without decoding. Check these before
 /// decoding untrusted files: a few hundred bytes can describe a flat 65535 x 65535 image.
 pub fn info(data: &[u8]) -> Result<(usize, usize, usize), String> {
+    if data.starts_with(predictive::MAGIC) {
+        return predictive::dims(data).map(|(w, h, _)| (w, h, 3));
+    }
     let mut r = ByteReader::new(data);
     if r.bytes(4)? != MAGIC {
         return Err("not an SCX7 file".into());
@@ -1687,6 +1711,9 @@ fn decode_impl_ref(data: &[u8], reference: Option<&[u8]>, ctx: Option<&FrameCtx>
 
 /// Decode the image; returns it and where the file ends.
 fn decode_body(data: &[u8], reference: Option<&[u8]>, ctx: Option<&FrameCtx>, threads: usize, verify: bool) -> Result<(Image, usize, FrameCtx), String> {
+    if data.starts_with(predictive::MAGIC) {
+        return Ok((predictive::decode(data, verify)?, data.len(), FrameCtx::default()));
+    }
     let prof = std::env::var_os("SCX_PROF").is_some();
     let mut tp = tick();
     let mut lap = |name: &str| {

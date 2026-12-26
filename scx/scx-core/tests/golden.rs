@@ -1,7 +1,7 @@
 //! Files written by released versions must decode to the same pixels for good.
 //!
 //! `golden/hashes.txt` has an FNV-1a hash of the pixels in each file: `golden/v*` were written by the
-//! released versions, the rest are the fuzz seeds. `v0.3.0_bad_table*` have the tables that versions before 0.3.1
+//! released versions, the rest are the fuzz seeds (`h_*` have SCH1 blocks). `v0.3.0_bad_table*` have the tables that versions before 0.3.1
 //! wrote wrong (one, and two in one tile), with hashes of the source pixels. If this test fails, the decoder can no longer
 //! read files that people have stored: fix the decoder. Add files and hashes, never replace one.
 
@@ -19,7 +19,7 @@ fn add(h: &mut u64, img: &Image) {
 fn stored_files_decode_to_the_same_pixels() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let list = include_str!("golden/hashes.txt");
-    assert_eq!(list.lines().count(), 76);
+    assert_eq!(list.lines().count(), 81);
     let mut bad = Vec::new();
     for (want, name) in list.lines().map(|l| l.split_once(' ').unwrap()) {
         let data = std::fs::read(dir.join(name)).expect(name);
