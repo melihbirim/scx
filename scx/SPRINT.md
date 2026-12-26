@@ -1,0 +1,29 @@
+# Sprint grouped RGB experiment
+
+Build from the scx directory.
+
+```sh
+cargo build --release -p scx-capi --features predictive-history
+cargo test --release -p scx-core --features predictive-history
+cargo test --release -p scx-core
+```
+
+For the Python adapter, set SCX_LIBRARY to the absolute path of the resulting shared library before importing scx. Use SequenceWriter with group=60, level=5, threads=1 and photo=True for the benchmark settings.
+
+**Experimental format.** An eligible grouped RGB recording can contain SCH1 blocks inside SCXG. Keep a feature-enabled reader with these files. Stock 0.4.0 cannot decode SCH1. The feature is off by default. Other blocks can still use SCX7. Retain original recordings during evaluation.
+
+The matcher checks the previous frame first, takes long matches early and checks recent distances and older frames for shorter matches. It compares long equal spans in batches of 512 pixels and measures the tail exactly. The maximum copy is 65,535 pixels. The checked writer verifies reconstructed tokens against the source pixels before accepting the block.
+
+Both builds let the C sequence reader borrow a frame directly from a cached group. The pointer expires on the next decoder call or when the decoder is freed. Copy it before retaining a frame. Python still returns independent arrays. The Rust frame and next methods retain their original signatures.
+
+## Paired benchmark
+
+One Linux run on 361 sessions from m1im/osworld-verified-scx at a904141d114dda3c9da772e734f915a6d9e340ec used five workers with rotating codec order, BBM Compact 0.2.0 with group 60 and span 32, and the SCX settings above. Times sum process CPU for the Python adapters including native work, excluding input loading and external comparisons.
+
+| Build | Bytes | Encode seconds | Decode seconds | Median warm seek ms |
+| --- | ---: | ---: | ---: | ---: |
+| BBM Compact | 378,878,256 | 186.76 | 104.90 | 1.532 |
+| Sprint f7b330e | 349,553,678 | 178.51 | 98.56 | 1.275 |
+| Sprint with borrowed frames | 349,553,678 | 182.23 | 98.05 | 0.666 |
+
+Every build reproduced 8,748 frames and 3,971 indexed reads exactly. Both Sprint builds produced identical hashes in all sessions. The new build beat BBM on all three of size, encode CPU and full decode CPU in 82 sessions. BBM had lower median encode and decode latency. The clearest gain over the first Sprint build was repeated indexed access. Encoding took 2.1% more CPU than the first build. Repeat timings on target hardware before drawing conclusions about small differences.

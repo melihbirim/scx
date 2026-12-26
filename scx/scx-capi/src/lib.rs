@@ -389,9 +389,9 @@ pub unsafe extern "C" fn scx_seq_decoder_new(
     })
 }
 
-unsafe fn lend(img: &scx_core::Image, px: *mut *const u8, px_len: *mut usize) {
-    *px = img.data.as_ptr();
-    *px_len = img.data.len();
+unsafe fn lend(img: &[u8], px: *mut *const u8, px_len: *mut usize) {
+    *px = img.as_ptr();
+    *px_len = img.len();
 }
 
 /// Decode the next frame (the first, after open; frame k + 1 after scx_seq_decoder_frame(k)).
@@ -407,7 +407,7 @@ pub unsafe extern "C" fn scx_seq_decoder_next(dec: *mut ScxSeqDecoder, px: *mut 
         return SCX_ERR_ARG;
     }
     let d = &mut *dec;
-    guard(SCX_ERR_CORRUPT, || match d.dec.next()? {
+    guard(SCX_ERR_CORRUPT, || match d.dec.frame_bytes(None)? {
         Some(img) => {
             lend(img, px, px_len);
             Ok(SCX_OK)
@@ -433,7 +433,7 @@ pub unsafe extern "C" fn scx_seq_decoder_frame(dec: *mut ScxSeqDecoder, k: u32, 
         return SCX_ERR_ARG;
     }
     guard(SCX_ERR_CORRUPT, || {
-        lend(d.dec.frame(k as usize)?, px, px_len);
+        lend(d.dec.frame_bytes(Some(k as usize))?.ok_or("frame index out of range")?, px, px_len);
         Ok(SCX_OK)
     })
 }

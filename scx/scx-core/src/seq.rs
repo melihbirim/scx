@@ -277,17 +277,48 @@ impl<'a> SeqDecoder<'a> {
         self.pos
     }
 
+    // Keep the group alive for the lifetime of the returned slice.
+    fn group_bytes(&mut self, index: usize) -> Result<&[u8], String> {
+        let (g, k) = (index / self.ix.group, index % self.ix.group);
+        if self.block.as_ref().map(|b| b.0) != Some(g) {
+            self.block = None; // before decoding the next one: never two groups in memory
+            let (a, b) = self.ix.ranges[g];
+            match decode_frame_ctx(&self.data[a..b], None, None, self.threads) {
+                Ok((img, _)) => self.block = Some((g, img.data)),
+                Err(e) => {
+                    self.reset();
+                    return Err(e);
+                }
+            }
+        }
+        let (w, h, ch) = self.dims;
+        let px = &self.block.as_ref().unwrap().1[k * w * h * ch..(k + 1) * w * h * ch];
+        Ok(px)
+    }
+
+    /// Borrow a packed frame without copying it out of a decoded group.
+    /// Passing None advances to the next frame. The borrow ends before
+    /// the next mutable access to the decoder.
+    pub fn frame_bytes(&mut self, index: Option<usize>) -> Result<Option<&[u8]>, String> {
+        let k = index.unwrap_or(self.pos);
+        if k >= self.ix.frames {
+            return if index.is_some() { Err("frame index out of range".into()) } else { Ok(None) };
+        }
+        if self.ix.group == 0 {
+            return match index {
+                Some(_) => Ok(Some(&self.frame(k)?.data)),
+                None => Ok(self.next()?.map(|img| img.data.as_slice())),
+            };
+        }
+        self.pos = k + 1;
+        self.group_bytes(k).map(Some)
+    }
+
     fn step(&mut self) -> Result<(), String> {
         if self.ix.group > 0 {
-            let (g, k) = (self.pos / self.ix.group, self.pos % self.ix.group);
-            if self.block.as_ref().map(|b| b.0) != Some(g) {
-                self.block = None; // before decoding the next one: never two groups in memory
-                let (a, b) = self.ix.ranges[g];
-                self.block = Some((g, decode_frame_ctx(&self.data[a..b], None, None, self.threads)?.0.data));
-            }
             let (w, h, ch) = self.dims;
-            let px = &self.block.as_ref().unwrap().1[k * w * h * ch..(k + 1) * w * h * ch];
             let mut data = self.cur.take().map_or(Vec::new(), |c| c.data);
+            let px = self.group_bytes(self.pos)?;
             data.clear();
             data.extend_from_slice(px);
             self.cur = Some(Image { width: w, height: h, channels: ch, data });
@@ -369,4 +400,39 @@ pub fn decode_sequence(data: &[u8], threads: usize, mut sink: impl FnMut(usize, 
 pub fn decode_sequence_frame(data: &[u8], k: usize, threads: usize) -> Result<Image, String> {
     let mut d = SeqDecoder::new(data, threads)?;
     Ok(d.frame(k)?.clone())
+}
+
+#[cfg(test)]
+mod borrowed_tests {
+    use super::*;
+
+    #[test]
+    fn alternating_views_and_owned_frames_across_groups() {
+        for group in [0, 1, 3] {
+            let opt = Options::default();
+            let mut enc = if group == 0 {
+                SeqEncoder::new(65, 33, 3, 3, &opt).unwrap()
+            } else {
+                SeqEncoder::grouped(65, 33, 3, group, &opt).unwrap()
+            };
+            let mut frames = Vec::new();
+            for k in 0..7 {
+                let mut frame = vec![17; 65 * 33 * 3];
+                frame[101 * k] = k as u8;
+                enc.add(&frame).unwrap();
+                frames.push(frame);
+            }
+            let bytes = enc.finish();
+            let mut dec = SeqDecoder::new(&bytes, 1).unwrap();
+            assert_eq!(dec.frame_bytes(None).unwrap().unwrap(), frames[0]);
+            assert_eq!(dec.frame(2).unwrap().data, frames[2]);
+            assert_eq!(dec.frame_bytes(None).unwrap().unwrap(), frames[3]);
+            assert_eq!(dec.frame_bytes(Some(1)).unwrap().unwrap(), frames[1]);
+            assert_eq!(dec.next().unwrap().unwrap().data, frames[2]);
+            assert!(dec.frame_bytes(Some(7)).is_err());
+            assert_eq!(dec.position(), 3);
+            assert_eq!(dec.frame_bytes(Some(6)).unwrap().unwrap(), frames[6]);
+            assert!(dec.frame_bytes(None).unwrap().is_none());
+        }
+    }
 }

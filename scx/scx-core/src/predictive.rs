@@ -4,7 +4,7 @@ use super::{
     bits::{
         hash32, hybrid_decode, hybrid_encode, hybrid_extra_bits, BitReader, BitWriter, ByteReader,
     },
-    copy_periodic, key, match_len,
+    key, match_len,
     rans::{self, FlatTables, MultiDecoder, MultiEncoder, Table},
     Image, Stats,
 };
@@ -224,7 +224,15 @@ fn choose(
     nb: Near,
 ) -> (usize, usize, usize, usize) {
     let n = p.len() / 3;
-    let len = |d| match_len::<3>(p, i, i - d, n);
+    // Let the platform byte comparator scan long unchanged spans.
+    let len = |d: usize| {
+        let stop = n.min(i + 65535);
+        let mut at = i;
+        while at + 512 <= stop && p[3 * at..3 * (at + 512)] == p[3 * (at - d)..3 * (at + 512 - d)] {
+            at += 512;
+        }
+        at - i + match_len::<3>(p, at, at - d, stop)
+    };
     let prefix = |d| p[i * 3..i * 3 + 8] == p[(i - d) * 3..(i - d) * 3 + 8];
     let mut a = (0, 0, 0, 0);
     if i >= frame {
@@ -421,7 +429,11 @@ fn reconstruct<const CHECK: bool>(data: &[u8], expected: &[u8]) -> Result<Image,
         k: 0,
     };
     let mut h = History::default();
-    let mut p = if CHECK { Vec::new() } else { vec![0u8; n * 3] };
+    let mut p = if CHECK {
+        Vec::new()
+    } else {
+        Vec::with_capacity(n * 3)
+    };
     let mut i = 0;
     let mut last = 0;
     while i < n {
@@ -446,7 +458,7 @@ fn reconstruct<const CHECK: bool>(data: &[u8], expected: &[u8]) -> Result<Image,
                     return Err("literal mismatch".into());
                 }
             } else {
-                p[3 * i..3 * i + 3].copy_from_slice(&rgb);
+                p.extend_from_slice(&rgb);
             }
             i += 1;
         } else {
@@ -483,7 +495,14 @@ fn reconstruct<const CHECK: bool>(data: &[u8], expected: &[u8]) -> Result<Image,
                     return Err("copy mismatch".into());
                 }
             } else {
-                copy_periodic(&mut p, 3 * i, 3 * d, 3 * l);
+                // Grow the initialized prefix. Each iteration can double
+                // the source span for an overlapping periodic copy.
+                let start = 3 * (i - d);
+                let end = 3 * (i + l);
+                while p.len() < end {
+                    let take = (end - p.len()).min(p.len() - start);
+                    p.extend_from_within(start..start + take);
+                }
             }
             i += l;
         }
