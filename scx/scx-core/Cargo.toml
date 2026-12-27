@@ -6,6 +6,3 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-
-[features]
-predictive-history = []

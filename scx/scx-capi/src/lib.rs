@@ -279,7 +279,6 @@ pub unsafe extern "C" fn scx_seq_encoder_new(width: u32, height: u32, channels: 
 /// # Safety
 /// Each of count valid pointers must address width*height*3 immutable
 /// bytes until return. Options null or valid. Output pointers writable.
-#[cfg(feature = "predictive-history")]
 #[no_mangle]
 pub unsafe extern "C" fn scx_rgb_batch(
     frames: *const *const u8,
@@ -492,7 +491,6 @@ pub unsafe extern "C" fn scx_seq_decoder_frame(dec: *mut ScxSeqDecoder, k: u32, 
 ///
 /// # Safety
 /// Valid decoder handle and writable output pointers required.
-#[cfg(feature = "predictive-history")]
 #[no_mangle]
 pub unsafe extern "C" fn scx_seq_decoder_take_group(
     dec: *mut ScxSeqDecoder,

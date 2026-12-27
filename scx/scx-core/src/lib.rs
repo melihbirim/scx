@@ -723,7 +723,6 @@ pub fn encode_checked(px: &[u8], reference: Option<&[u8]>, ctx: Option<&(FrameCt
         let (out, _, enc) = encode_frame_ctx(px, reference, ctx.map(|c| &c.0), w, h, channels, opt);
         // Decode and check every residual and every copied byte against
         // the input. Failure falls through to the full stock verification.
-        #[cfg(feature = "predictive-history")]
         // The fault-injection hook mutates a materialized output, so give
         // an armed test the materializing path below.
         if out.starts_with(predictive::MAGIC) && channels==3 &&
@@ -755,7 +754,6 @@ pub fn encode_checked(px: &[u8], reference: Option<&[u8]>, ctx: Option<&(FrameCt
 
 /// pw = bytes (channels) per pixel, 1..4. `rgb` holds `top` reference rows, then the h rows coded.
 fn encode_body(rgb: &[u8], w: usize, h: usize, top: usize, prev: Option<&FrameCtx>, opt: &Options, pw: usize) -> (Vec<u8>, Stats, FrameCtx) {
-    #[cfg(feature="predictive-history")]
     if top==0 && pw==3 && opt.depth>0 && opt.photo && opt.frame_rows>=32 && opt.frame_rows<h && h%opt.frame_rows==0 && (32..=65535).contains(&w) && h<=65535 && w*h<=1<<28 {
         if let Some((bytes,stats))=predictive::encode(rgb,w,h,opt.frame_rows) {return (bytes,stats,FrameCtx::default());}
     }

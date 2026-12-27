@@ -122,11 +122,31 @@ Coded as a separate plane with the same tile mode logic. Fully opaque tiles set 
 - **Container SCXQ** (`scx-core/src/seq.rs`): `"SCXQ" | u32 N | u32 key_interval | N × u32 lengths | frames`. Every `key_interval`-th frame is a key frame (no reference). API: `encode_sequence`, `decode_sequence`, `decode_sequence_frame(k)` (decodes from the last key frame), `sequence_len`.
 - **API:** `encode_frame(px, Option<reference>, …)`, `decode_frame(data, Option<reference>, threads)`, `needs_reference(data)`, `info(data)`.
 - **Frame context** (`FrameCtx`, `encode_frame_ctx` / `decode_frame_ctx`): byte 16 holds flags: bit 0 `F_REF` (pixels), bit 1 `F_PAL` (palette coded against the colour dictionary), bits 2–6 (table S0, S1, D, DY, DX reused, not sent). Context bits are only valid with `F_REF`. The context is the colour dictionary (this frame's palette in rank order, then remembered colours it lacks, max 16K) and the five LZ tables in use. Key frames start a fresh dictionary. A dictionary palette entry is a varint: 0 = new colour (pw raw bytes follow), else 1 + zigzag(index − (last index + 1)).
-- **Container SCXG (group mode):** `"SCXG" | u32 N | u32 group | u32 frame height h | ceil(N / group) × u32 block length | blocks`. A block is one SCX7 image without reference, h × (frames in the block) rows, so it decodes like any image. The reader checks every block's size against the header before decoding; a block of more than one frame has at most 2^28 pixels, and any block 65535 rows. The encoder lowers `group` to fit. Encoder: `Options::frame_rows` = h tells it that the image is a stack (photo classifier looks at the same place in all frames above, photo pixels are indexed, the match one frame up is always tried, scrolls between neighbouring frames are searched). Files use the extension `.scxq` too.
+- **Container SCXG (group mode):** `"SCXG" | u32 N | u32 group | u32 frame height h | ceil(N / group) × u32 block length | blocks`. A block is one image without reference, h × (frames in the block) rows, so it decodes like any image: SCX7, or SCH1 (below) for RGB desktops. The reader checks every block's size against the header before decoding; a block of more than one frame has at most 2^28 pixels, and any block 65535 rows. The encoder lowers `group` to fit. Encoder: `Options::frame_rows` = h tells it that the image is a stack (photo classifier looks at the same place in all frames above, photo pixels are indexed, the match one frame up is always tried, scrolls between neighbouring frames are searched). Files use the extension `.scxq` too.
 - **C ABI:** `scx_seq_encoder_new/add/finish/free`, `scx_seq_encoder_new_grouped`, `scx_seq_decoder_new/next/frame/free`, return code `SCX_END`. The decoder borrows the caller's buffer and lends each frame until its next call.
 - **Python:** `scx/python`, ctypes over the C ABI, numpy arrays in and out. `scx pack` (`pack.py`) writes one SCXG file per run and frame size, and `<run>.scxq.json`: `{"images": [{"name", "file", "frame"}, …]}`, one entry per PNG in step order. (The recorder's `.json` is another one: `width`, `height`, `frames`, `times`.)
 - **Browser:** `scx-wasm` (plain exports: `scx_alloc`, `scx_dec_new/frame/reset/free`, `scx_dec_rgba/width/height`, `scx_dec_block` and `scx_dec_block_frame` for SCXG; status OK / ERR / NEED_KEY), RGBA out. JS `ScxSequence` reads both containers. Live streams: `StreamEncoder` (key frame every N or forced); frames are self-describing SCX7, sent one per message.
 - **Next:** cheaper raw escape bits (a third of a reference frame).
+
+## Blocks of RGB desktops (format SCH1)
+- **Where:** only blocks of a SCXG file, 3 channels, 2 or more frames, width and frame height 32 to 65535, at most 2^28 pixels. The encoder uses it at levels 1–9 with photo tiles on, unless the first, middle and last frame of the block have at most min(4096, frame pixels / 16) colours together, or the block needs over 2^25 symbols. Then it writes SCX7. The limit comes from 376 recordings: 15 with 465 to 1,955 colours in a frame, all smaller as SCX7, and 361 OSWorld runs, all but one over 10,000. Nothing in between was measured. The level and the thread count change nothing.
+- **Layout:** `"SCH1" | u32 w | u32 rows | u32 frame height | 192 tables | u32 length, codes | u32 length, extra bits | u32 hash32 of all before`. Tables have scale 11. The codes are 4-lane rANS, one lane per symbol in turn. Values are hybrid integers: below 16 the symbol itself, else the symbol plus extra bits.
+- **Tokens**, in pixel order. The kind is coded in a context of the left, upper and upper-left pixel and the last kind (tables 0–47):
+
+  | Kind | Copies from | Length |
+  |---|---|---|
+  | 0 | nothing: a literal | 1 |
+  | 1, 2 | the left pixel, the pixel above | 1 |
+  | 3, 4 | the same | 2 + value |
+  | 5 | the same place one frame up | 2 + value |
+  | 6 | the same place 2 + r frames up | 2 + value, then r |
+  | 7 | one of the last 12 distances, r | 2 + value, then r |
+  | 8 | y rows up and x pixels aside | 2 + value, then y and zigzag x |
+
+  Lengths go up to 65535. Lengths, r, y and x use tables 49–58. Kind 8, and kind 7 with r > 0, move their distance to the front of the 12.
+- **Literals:** G, then R − G, then B − G, each as the zigzag difference from the clamped gradient left + up − upper-left (tables 60–191).
+- **Check:** the encoder reads the block back against the source pixels before it accepts it.
+- **Compatibility:** 0.4.1 and older stop with "not an SCX7 file". Later versions must keep reading these blocks. A change to the layout needs a new magic.
 
 ## Coder choice per tile (encoder only, format unchanged)
 - **Why:** on real web pages the classifier sent tiles to the photo coder that the LZ coder codes 3–4× smaller (soft gradients, shadows, repeated cards), and a photo that only scrolled was coded again in full, because `is_photo` looked for it in the reference at the same position only.

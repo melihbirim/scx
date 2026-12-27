@@ -11,24 +11,33 @@ outputs: `corpus2/`, `bench.py`.
 
 | KB per screenshot | OSWorld | GUI-360 | OSWorld runs where SCX group mode is smaller |
 |---|---|---|---|
-| **SCX, group mode** (`-g 60`, `scx pack`) | **45.8** | **3.17** | |
-| SCX, key frames (`-k 60`, the default) | 58.5 | 4.52 | 320 of 361 |
-| zstd -19 with a long window, raw pixels | 53.4 | 3.47 | 200 of 361 |
-| Animated WebP, libwebp `minimize_size` | 59.1 | | 286 of 361 |
+| **SCX, group mode** (`-g 60`, `scx pack`) | **39.6** | **3.17** | |
+| SCX, key frames (`-k 60`, the default) | 58.5 | 4.52 | 350 of 361 |
+| zstd -19 with a long window, raw pixels | 53.4 | 3.47 | 310 of 361 |
+| Animated WebP, libwebp `minimize_size` | 59.1 | | 346 of 361 |
 | AV1 lossless, slowest preset | | 12.7 | |
 | One lossless WebP per screenshot | 283 | 22.4 | |
 | The original PNGs | 405 | 82.0 | |
 
-- As files: 3.54 GB of PNG to 405 MB, 8.7x smaller, action logs included.
-  The runs vary a lot: 1.3x to 60.6x, median 7.9x.
+- As files: 3.54 GB of PNG to 351 MB, 10x smaller, action logs included. The published dataset was written
+  by an older version: 405 MB, 1.3x to 60.6x smaller per run, median 7.9x.
   [Dataset](https://huggingface.co/datasets/m1im/osworld-verified-scx),
   [viewer](https://huggingface.co/spaces/m1im/osworld-agent-runs), scripts in `scx/examples/osworld`.
 - One WebP per screenshot on OSWorld is measured on every 8th screenshot (1,094).
-- Encode, one thread, Apple M2 Pro: 164 Mpx/s in group mode, 115 with key frames (GUI-360).
-  zstd -19 is about 7x slower than group mode. This includes the check: every frame is decoded again and
-  compared. Without it: 187 and 124. On six OSWorld runs the check adds 12–43% to the encode time at
-  level 5 and 47–72% at level 0.
-- Group mode keeps up to 60 frames in memory, 373 MB at 1080p, when writing and reading.
+- Group mode codes full desktops as SCH1 blocks, recordings with few colours (all of GUI-360) as SCX7 blocks.
+  SCH1 took OSWorld from 45.8 to 39.6 KB. 22 of the 361 runs got larger, by up to 20%.
+- Encode, one thread, Apple M2 Pro, with the check (every frame is decoded again and compared):
+
+  | Mpx/s | Six OSWorld runs, 98 screenshots | GUI-360 |
+  |---|---|---|
+  | Group mode | 267 (62 with SCX7 blocks) | 164 |
+  | Key frames | 39 | 115 |
+  | zstd -19 with a long window | 20x slower than group mode | 7x slower |
+
+- What the check costs, measured before SCH1: 187 and 124 Mpx/s without it on GUI-360. On six OSWorld runs
+  it adds 12–43% to the encode time at level 5 and 47–72% at level 0.
+- Group mode keeps up to 60 frames in memory, 373 MB at 1080p, when writing and reading. Peak while writing:
+  1.0x that for SCH1 blocks, 2.1x for SCX7 blocks, up to 10x when every screen is a new full-screen photo.
 
 ## Single screenshots
 
@@ -75,8 +84,8 @@ Level 1 against libwebp's default depends on the content. One thread, the last t
 
 - **Photos.** They have to be stored exactly. On news photos and maps, lossy H.264 is about 3.5x smaller.
 - **Desktop screenshots, one at a time.** Larger than WebP, see above.
-- **Runs without photos.** zstd -19 with a long window is smaller on 161 of the 361 runs. 90% of SCX's lead
-  comes from the 74 runs where zstd needs over 100 KB per screenshot.
+- **Some runs without photos.** zstd -19 with a long window is smaller on 51 of the 361 runs. 70% of SCX's lead
+  comes from the 74 runs where zstd needs over 100 KB per screenshot. On the others SCX is 16% smaller.
 - **Default mode on agent runs.** The size of animated WebP. Group mode is what makes it smaller.
 - **Downscaled phone captures** gain about 1.1x over WebP, frames taken from video about 1.5x.
 

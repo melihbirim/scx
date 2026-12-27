@@ -35,7 +35,7 @@ from typing import Iterator, Optional, Union
 
 import numpy as np
 
-__all__ = ["encode", "decode", "info", "encode_webp", "SequenceWriter", "SequenceReader", "StreamEncoder", "recover", "ScxError"]
+__all__ = ["encode", "decode", "info", "encode_webp", "encode_rgb_batch", "SequenceWriter", "SequenceReader", "StreamEncoder", "recover", "ScxError"]
 __version__ = "0.4.1"
 
 _OK, _ERR_ARG, _ERR_CORRUPT, _ERR_INTERNAL, _END = 0, 1, 2, 3, 4
@@ -71,10 +71,9 @@ def _load() -> C.CDLL:
         "scx_stream_encoder_new": (C.c_int, [C.c_uint32, C.c_uint32, C.c_uint32, C.c_uint32, C.POINTER(_Options), C.POINTER(C.c_void_p)]),
         "scx_stream_encoder_encode": (C.c_int, [C.c_void_p, u8p, C.c_size_t, C.c_int, cu8pp, szp, C.POINTER(C.c_int)]),
         "scx_stream_encoder_free": (None, [C.c_void_p]),
+        "scx_rgb_batch": (C.c_int, [cu8pp, C.c_uint32, C.c_uint32, C.c_uint32, C.c_uint32, C.POINTER(_Options), u8pp, szp]),
+        "scx_seq_decoder_take_group": (C.c_int, [C.c_void_p, C.c_uint32, u8pp, szp]),
     }
-    if hasattr(lib, "scx_rgb_batch"):  # experimental, only in a library built with predictive-history
-        sig["scx_rgb_batch"] = (C.c_int, [cu8pp, C.c_uint32, C.c_uint32, C.c_uint32, C.c_uint32, C.POINTER(_Options), u8pp, szp])
-        sig["scx_seq_decoder_take_group"] = (C.c_int, [C.c_void_p, C.c_uint32, u8pp, szp])
     for fn, (res, args) in sig.items():
         f = getattr(lib, fn)
         f.restype, f.argtypes = res, args
@@ -284,7 +283,8 @@ class SequenceWriter:
     group=N (e.g. 60) is for storing finished runs: N frames are held and coded together, so each
     can copy from all the ones before it. Smaller files, but the group's pixels stay in memory
     (60 frames of 1080p RGB: 373 MB), here and in the reader. key_interval is then not used. With a
-    path, the .part file is coded at level 0 and the groups are coded from it in finish().
+    path, the .part file is coded at level 0 and the groups are coded from it in finish(). Groups of
+    RGB desktops come out the same at levels 1 to 9, and use one thread.
 
     finish() returns the file's bytes (and writes it to path, if given). As a context manager it
     finishes on exit, also when the block raised: a failed run is the one to keep. close() discards."""
@@ -582,7 +582,3 @@ class StreamEncoder:
             self.close()
         except Exception:
             pass
-
-
-if not hasattr(_lib, "scx_rgb_batch"):  # experimental, only with a library built with predictive-history
-    del encode_rgb_batch, SequenceReader._take_group, SequenceReader.iter_grouped

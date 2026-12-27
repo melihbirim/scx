@@ -7,7 +7,7 @@ Lossless screenshot codec. Fast WebP encoder. Rust. BSD-3-Clause.
 | | Gain |
 |---|---|
 | Encode | 5–9x faster than WebP lossless. |
-| Sequences | Stored runs: 6x smaller than one WebP per screenshot, 22% smaller than animated WebP. |
+| Sequences | Stored runs: 7x smaller than one WebP per screenshot, 33% smaller than animated WebP. |
 | WebP | Standard files, 2–12x faster than libwebp. 5% smaller to 9% larger, by content. |
 | Browser | Lossless WebP from a canvas. The same file in every browser. |
 
@@ -46,14 +46,14 @@ Not the best choice for:
 Anything that takes screenshots all the time.
 
 - **AI agents.** Computer-use and browser agents screenshot every step. A 1,000-step run at
-  1080p is ~46 MB instead of ~283 MB as one WebP per screenshot. Storing these runs is SCX's goal.
+  1080p is ~40 MB instead of ~283 MB as one WebP per screenshot. Storing these runs is SCX's goal.
   - `scx pack runs/` makes one file per run, in step order, and checks every frame. 361
     [OSWorld runs](https://huggingface.co/datasets/m1im/osworld-verified-scx): 3.54 GB of PNG to
-    405 MB. [Step through them](https://huggingface.co/spaces/m1im/osworld-agent-runs).
+    351 MB (405 MB as published, by an older version). [Step through them](https://huggingface.co/spaces/m1im/osworld-agent-runs).
     From Python: `SequenceWriter(group=60)`.
-  - Against `zstd -19 --long=30` on raw frames: 14% smaller in total, thanks to runs with photos.
-    Without photos they are even. SCX encodes about 7x faster.
-  - Needs memory: the pixels of 60 frames, 373 MB at 1080p. While writing about 2.2x that, up to 10x
+  - Against `zstd -19 --long=30` on raw frames: 26% smaller in total, and smaller on 310 of the
+    361 runs. SCX encodes 7 to 20x faster.
+  - Needs memory: the pixels of 60 frames, 373 MB at 1080p. While writing 1.1 to 2.2x that, up to 10x
     when every screen is a new full-screen photo.
   - The default mode codes each frame as it comes: ~58 MB, about the size of animated WebP.
   - Need a file that plays in every browser? `scx webpanim DIR -o run.webp` (Rust and CLI only).
@@ -61,7 +61,7 @@ Anything that takes screenshots all the time.
 - **Monitoring.** Dashboards and screens captured every few seconds.
 - **Screen recording.** Lossless, frame-exact, random access.
 - **Datasets.** GUI agent trajectories on Hugging Face. 5x less to store and download than one
-  WebP per screenshot (6x with `group=60`), when the frames are direct captures.
+  WebP per screenshot (7x with `group=60`), when the frames are direct captures.
 
 Not for photos, vector art, downscaled phone captures (~1.1x gain) or frames taken from
 video (~1.5x).

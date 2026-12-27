@@ -51,10 +51,11 @@ scx.recover("run.scxq.part", "run.scxq")          # number of frames saved
 
 Then delete the `.part` file. While it is there, the next run writes `run.scxq.2.part`.
 
-For finished runs, `group=60` codes up to 60 frames together. ~46 KB per 1080p frame: 6x smaller
+For finished runs, `group=60` codes up to 60 frames together. ~40 KB per 1080p frame: 7x smaller
 than one WebP per screenshot. The group's pixels stay in memory (60 frames of 1080p: 373 MB), here
-(about 2.2x that, up to 10x with full-screen photos) and in the reader. With a path, the groups are coded
-at the end, from the `.part` file: 1.2–2x the time of `SequenceWriter(group=60)` without one. Versions up to 0.2.1 can't read these files.
+(1.1 to 2.2x that, up to 10x with full-screen photos) and in the reader. With a path, the groups are coded
+at the end, from the `.part` file: 1.2–3.5x the time of `SequenceWriter(group=60)` without one.
+Versions up to 0.4.1 stop with an error on most of these files.
 
 ```python
 with scx.SequenceWriter("run.scxq", group=60) as w: ...
