@@ -3,6 +3,8 @@
     scx pack SRC -o OUT/NAME        # first
     python build_osworld.py SRC OUT/NAME
 
+Do this once per archive. Runs of other archives already in OUT/runs.jsonl stay.
+
 SRC is the source tree with the original names: SRC/<domain>/<task id>/step_*.png, and per run
 traj.jsonl and result.txt when they were fetched. osworld_tasks.json holds the task texts (task id
 -> text), from the OSWorld repository at the commit named in the card. Nothing is uploaded.
@@ -49,24 +51,27 @@ Every screenshot was decoded and compared with its PNG: same pixels. PNG metadat
 ## Source
 
 [xlangai/ubuntu_osworld_verified_trajs](https://huggingface.co/datasets/xlangai/ubuntu_osworld_verified_trajs),
-`{name}.zip`, revision `{rev}`. MIT, as stated on its card.{subset}
+revision `{rev}`. MIT, as stated on its card.
+
+{sources}
+
 Not made or endorsed by the OSWorld authors. They do not recommend these runs as training data.
 
 Task texts: [OSWorld](https://github.com/xlang-ai/OSWorld), commit `d6f2190`, the published version when
-these runs were made (22 and 23 July 2025). Apache-2.0, copy in `LICENSE-OSWorld`. Some tasks were reworded later.
+these runs were made (21 to 23 July 2025). Apache-2.0, copy in `LICENSE-OSWorld`. Some tasks were reworded later.
 
 Screens and logs show public web pages, test accounts and names from the tasks, as in the source.
 
 ## Files
 
 - `runs.jsonl`: one line per run, with its domain, task id, task text, number of screenshots, sizes{score}.
-- `{name}/<domain>/<task id>.scxq`: the screenshots.
-- `{name}/<domain>/<task id>.scxq.json`: which frame is which original PNG.
+- `<archive>/<domain>/<task id>.scxq`: the screenshots.
+- `<archive>/<domain>/<task id>.scxq.json`: which frame is which original PNG.
 {files}
 ## Load
 
 ```sh
-pip install "scx-codec==0.3.2" huggingface_hub
+pip install "scx-codec==0.5.1" huggingface_hub
 ```
 
 ```python
@@ -75,7 +80,7 @@ pip install "scx-codec==0.3.2" huggingface_hub
 Any frame, in any order. The first one decodes its group of up to 60 frames and keeps it in memory
 (about 370 MB at 1080p), the rest come from there.
 
-Later versions of scx-codec read these files too. The original PNGs stay available at the source.
+Needs scx-codec 0.5.0 or later. The original PNGs stay available at the source.
 
 ## Citation
 
@@ -101,7 +106,7 @@ from huggingface_hub import snapshot_download
 
 root = Path(snapshot_download("m1im/osworld-verified-scx", repo_type="dataset"))
 row = json.loads((root / "runs.jsonl").read_text().splitlines()[0])
-run = root / row["run"]                                   # <name>/<domain>/<task id>
+run = root / row["run"]                                   # <archive>/<domain>/<task id>
 print(row["task"])
 
 images = json.loads(Path(f"{run}.scxq.json").read_text())["images"]
@@ -119,7 +124,7 @@ STEPS = """for line in (run / "traj.jsonl").read_text().splitlines():
     pixels = reader[frame]                                # numpy array: height, width, channels
     print(step["step_num"], pixels.shape, str(step["action"])[:80])
 """
-LOGS = """- `{name}/<domain>/<task id>/traj.jsonl` and `result.txt`: the agent's actions and the score, unchanged.
+LOGS = """- `<archive>/<domain>/<task id>/traj.jsonl` and `result.txt`: the agent's actions and the score, unchanged.
 
 The screen recordings and `runtime.log` files of the source are not included.
 """
@@ -164,19 +169,27 @@ def main(src, out, rev="5473c39e42a538a187a9b2c2b499db59d560fd8c", total=361):
     assert runs == packed, f"runs differ: {sorted(runs ^ packed)[:3]}"
     with ThreadPoolExecutor(4) as ex:                     # each run holds up to 60 frames twice
         rows = list(ex.map(lambda p: check(src, out, p), index))
+    done = f"{len(rows)} runs of {out.name}, {sum(r['screenshots'] for r in rows)} screenshots equal their PNGs"
+    table = out.parent / "runs.jsonl"
+    old = [json.loads(x) for x in table.read_text().splitlines()] if table.exists() else []
+    rows = [r for r in old if r["run"].split("/")[0] != out.name] + rows
+    archives = {}
+    for r in rows:
+        archives.setdefault(r["run"].split("/")[0], []).append(r["screenshots"])
+    part = lambda n: f"all {total} runs" if len(n) == total else \
+        f"{len(n)} of its {total} runs, with {min(n)} to {max(n)} screenshots each"
     logs = ["score" in r for r in rows]
     assert all(logs) or not any(logs), "some runs have no log"
-    (out.parent / "runs.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
+    table.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
     shutil.copyfile(Path(__file__).with_name("LICENSE-OSWorld"), out.parent / "LICENSE-OSWorld")
-    size = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
-    png, name = sum(r["png_bytes"] for r in rows), out.name
+    size = sum(p.stat().st_size for a in archives for p in (out.parent / a).rglob("*") if p.is_file())
+    png = sum(r["png_bytes"] for r in rows)
     (out.parent / "README.md").write_text(CARD.format(
         runs=len(rows), frames=sum(r["screenshots"] for r in rows), png=png / 1e6, packed=size / 1e6,
-        ratio=png / size, name=name, rev=rev, files=LOGS.format(name=name) if all(logs) else NO_LOGS,
-        example=HEAD + (STEPS if all(logs) else SHOTS),
-        score=" and score" if all(logs) else "", subset="" if len(rows) == total else
-        f"\n{len(rows)} of its {total} runs: 3 random ones with 10 or more steps from each of 10 domains."))
-    print(f"{len(rows)} runs, {sum(r['screenshots'] for r in rows)} screenshots equal their PNGs, "
+        ratio=png / size, rev=rev, files=LOGS if all(logs) else NO_LOGS,
+        sources="\n".join(f"- `{a}.zip`: {part(n)}" for a, n in archives.items()),
+        example=HEAD + (STEPS if all(logs) else SHOTS), score=" and score" if all(logs) else ""))
+    print(f"{done}. Dataset: {len(rows)} runs, "
           f"{png / 1e6:.1f} MB -> {size / 1e6:.1f} MB, action logs: {all(logs)}")
 
 
