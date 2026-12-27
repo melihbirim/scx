@@ -111,7 +111,6 @@ impl SeqEncoder {
             return Err("invalid RGB batch".into());
         }
         for chunk in frames.chunks(e.group) {
-            #[cfg(feature = "predictive-history")]
             if opt.depth > 0 && opt.photo && w >= 32 && h >= 32 && chunk.len() > 1 {
                 if let Some(data) = crate::predictive::batch(chunk, w, h) {
                     e.coded.push(data);

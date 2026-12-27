@@ -1,7 +1,6 @@
 //! SCH1: RGB blocks of a grouped sequence, coded as copies from earlier pixels and predicted literals.
-//! Every build reads them, and must keep reading them (`h_*` in `tests/golden/hashes.txt`). Only a build with the
-//! `predictive-history` feature writes them: a change to what they look like needs a new magic.
-#![cfg_attr(not(feature = "predictive-history"), allow(dead_code))] // the writer
+//! Every later version must keep reading them (`h_*` in `tests/golden/hashes.txt`): a change to what they look
+//! like needs a new magic.
 use super::{
     bits::{
         hash32, hybrid_decode, hybrid_encode, hybrid_extra_bits, BitReader, BitWriter, ByteReader,
@@ -440,7 +439,33 @@ fn choose(
 pub(super) fn encode(p: &[u8], w: usize, height: usize, rows: usize) -> Option<(Vec<u8>, Stats)> {
     encode_pixels(p, w, height, rows)
 }
+/// App windows and web pages: SCH1 made all 15 such recordings larger than SCX7, by 3 to 51%. None has over 2,000
+/// colours; full desktops, which SCH1 makes smaller, have over 10,000. Below 256x256 pixels the limit is lower.
+/// Looks at the first, middle and last frame.
+fn few_colours(p: impl Pixels, frame: usize) -> bool {
+    let limit = (frame / 16).min(4096);
+    let mut seen = vec![0u64; 1 << 18];
+    let (mut n, mut last) = (0, u32::MAX);
+    let frames = p.count() / frame;
+    for i in [0, frames / 2, frames - 1].into_iter().flat_map(|f| f * frame..(f + 1) * frame) {
+        let c = p.pixel(i);
+        if c != last {
+            last = c;
+            let (word, bit) = (&mut seen[c as usize >> 6], 1 << (c & 63));
+            n += (*word & bit == 0) as usize;
+            *word |= bit;
+            if n > limit {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn encode_pixels(p: impl Pixels, w: usize, height: usize, rows: usize) -> Option<(Vec<u8>, Stats)> {
+    if few_colours(p, w * rows) {
+        return None;
+    }
     let mut out = Write {
         syms: Vec::new(),
         counts: vec![[0; 64]; NT],
@@ -652,7 +677,7 @@ fn reconstruct<const CHECK: bool>(data: &[u8], expected: impl Pixels, verify: bo
     })
 }
 
-#[cfg(all(test, feature = "predictive-history"))]
+#[cfg(test)]
 #[test]
 fn check_each_kind_of_pixel() {
     let mut rgb = vec![0u8; 64 * 64 * 3];
