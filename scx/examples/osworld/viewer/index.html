@@ -28,14 +28,14 @@
   :focus-visible { outline: 3px solid var(--mark); outline-offset: 2px; }
 
   main { padding: 1.25rem; min-width: 0; }
-  main > * { max-width: calc((100dvh - 18.5rem) * 16 / 9); min-width: min(100%, 30rem); margin-inline: auto; }
+  main > * { max-width: calc((100dvh - 20rem) * 16 / 9); min-width: min(100%, 30rem); margin-inline: auto; }
   #task { margin-block: 0 .75rem; font-size: 1.25rem; line-height: 1.35; max-height: 6em; overflow-y: auto; overflow-wrap: anywhere; }
   #task:empty { display: none; }
   .stage { overflow: auto; background: #7d8587; }
   .screen { position: relative; }
   .screen canvas, .screen svg { display: block; width: 100%; height: auto; }
   .screen svg { position: absolute; inset: 0; height: 100%; pointer-events: none; }
-  .stage.actual { max-height: calc(100dvh - 18.5rem); min-height: 16rem; }
+  .stage.actual { max-height: calc(100dvh - 20rem); min-height: 16rem; }
   .stage.actual .screen { width: 1920px; }
   svg * { fill: none; stroke-linecap: round; }
   .halo { stroke: #fff; stroke-width: 8; }
@@ -50,8 +50,9 @@
   #action { margin-top: .75rem; font-size: 1.25rem; line-height: 1.35; overflow-wrap: anywhere; white-space: pre-wrap; max-height: 6.8em; overflow-y: auto; }
   #about { margin-top: .25rem; color: #2f383b; }
   #about.bad { color: var(--bad); font-weight: 600; }
+  #source { margin-block: 0; color: #2f383b; overflow-wrap: anywhere; }
 
-  aside { background: var(--panel); border-left: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; max-height: calc(100dvh - 3.6rem); }
+  aside { background: var(--panel); border-left: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; contain: size; }
   h2 { margin: 0; padding: .75rem 1rem .5rem; font-size: 1rem; font-weight: 600; }
   .solved { color: var(--good); } .failed { color: var(--bad); }
   ol { position: relative; margin: 0; padding: 0; list-style: none; overflow-y: auto; }
@@ -70,7 +71,7 @@
     body { display: block; }
     main { padding: .75rem; }
     main > * { max-width: none; }
-    aside { border: 0; border-top: 1px solid var(--line); max-height: none; }
+    aside { border: 0; border-top: 1px solid var(--line); contain: none; }
     ol { max-height: 60dvh; }
     .controls { flex-wrap: wrap; }
     .controls input { flex: 1 0 100%; order: -1; }
@@ -82,6 +83,7 @@
 <body>
 <header>
   <h1>OSWorld agent runs, step by step</h1>
+  <label>Archive <select id="archive"></select></label>
   <label>App <select id="app"></select></label>
   <label>Run <select id="run"></select></label>
   <a href="https://huggingface.co/datasets/m1im/osworld-verified-scx" target="_blank" rel="noopener">Get the dataset</a>
@@ -103,6 +105,8 @@
   </div>
   <div id="action" aria-live="polite"></div>
   <div id="about">Loading the list of runs</div>
+  <p id="source" hidden>Source: <a id="zip" target="_blank" rel="noopener"></a>, revision <a id="revision" target="_blank" rel="noopener"></a>.
+    Task text from OSWorld commit <a href="https://github.com/xlang-ai/OSWorld/tree/d6f2190/evaluation_examples" target="_blank" rel="noopener">d6f2190</a>.</p>
 </main>
 <aside>
   <h2 id="score">Steps</h2>
@@ -113,6 +117,9 @@
 import { ScxDecoder, ScxSequence } from "./scx.js";
 
 const DATA = "https://huggingface.co/datasets/m1im/osworld-verified-scx/resolve/main/";
+// ponytail: one source revision for all archives; add it to runs.jsonl when an archive comes from another one
+const SOURCE = "https://huggingface.co/datasets/xlangai/ubuntu_osworld_verified_trajs", REVISION = "5473c39e42a538a187a9b2c2b499db59d560fd8c";
+const FIRST = "claude-4-sonnet-20250514-50steps/"; // the archive that addresses without an archive name mean
 const APPS = { chrome: "Chrome", gimp: "GIMP", libreoffice_calc: "LibreOffice Calc", libreoffice_impress: "LibreOffice Impress",
   libreoffice_writer: "LibreOffice Writer", multi_apps: "Several apps", os: "Ubuntu desktop", thunderbird: "Thunderbird", vlc: "VLC", vs_code: "VS Code" };
 const $ = id => document.getElementById(id);
@@ -122,10 +129,12 @@ let rows = [], row, seq, steps = [], at = 0, dec, loading;
 const size = n => n < 1e6 ? `${Math.round(n / 1e3)} KB` : `${(n / 1e6).toFixed(1)} MB`;
 const count = (n, what) => `${n} ${what}${n === 1 ? "" : "s"}`;
 const short = s => (s = s.trim().replace(/\s+/g, " ")).length > 60 ? s.slice(0, 58).trimEnd() + "…" : s;
+const archive = r => r.run.split("/")[0];
 const verdict = s => s === 1 ? "solved" : s === 0 ? "not solved" : `partly solved (${s.toFixed(2)})`;
 
 // The log's action, in words. Past tense: each screenshot was taken after its action.
 function words(a) {
+  if (!a?.input) a = a?.action_type ?? a; // some logs have {"action_type": "FAIL"} for "FAIL"
   if (a === "DONE") return "Said the task is done";
   if (a === "FAIL") return "Said the task can't be done";
   const i = a?.input;
@@ -181,7 +190,7 @@ function show(k) {
   const b = list.children[at].firstChild;
   b.setAttribute("aria-current", "step");
   list.scrollTop = b.offsetTop - list.clientHeight / 2;
-  history.replaceState(null, "", `#${row.domain}/${row.task_id}/${at + 1}`);
+  history.replaceState(null, "", `#${row.run}/${at + 1}`);
 }
 
 const get = async (path, signal) => {
@@ -207,6 +216,9 @@ async function open(r, k = 0) {
     // ponytail: one .scxq per run, true for this dataset; runs that change size have several
     const frame = Object.fromEntries(index.images.map(i => [i.name, i.frame]));
     row = r;
+    $("zip").textContent = `${archive(r)}.zip`;
+    $("zip").href = `${SOURCE}/blob/${REVISION}/${archive(r)}.zip`;
+    $("source").hidden = false;
     $("task").textContent = `Task: ${r.task.trim()}`;
     steps = log.trim().split("\n").map(l => JSON.parse(l)).map(s => ({ action: s.action, frame: frame[s.screenshot_file] }));
     seq = new ScxSequence(dec, new Uint8Array(file));
@@ -230,23 +242,33 @@ async function open(r, k = 0) {
   }
 }
 
-function listRuns(app) {
-  $("app").value = app;
-  $("run").replaceChildren(...rows.filter(r => r.domain === app).map(r =>
-    new Option(short(r.task), r.task_id)));
+// Fill the three lists so that they show this run.
+function list(r) {
+  const here = rows.filter(x => archive(x) === archive(r));
+  $("archive").value = archive(r);
+  $("app").replaceChildren(...Object.keys(APPS).map(a => [a, here.filter(x => x.domain === a).length]).filter(([, n]) => n)
+    .map(([a, n]) => new Option(`${APPS[a]} (${n})`, a)));
+  $("app").value = r.domain;
+  $("run").replaceChildren(...here.filter(x => x.domain === r.domain).map(x => new Option(short(x.task), x.run)));
+  $("run").value = r.run;
 }
 
-// #chrome/<task id>/<step>: the address always points at the step on screen
+// #<archive>/chrome/<task id>/<step>: the address always points at the step on screen
 function fromAddress() {
-  const [app, id, k] = decodeURIComponent(location.hash.slice(1)).split("/");
-  const asked = rows.find(r => r.domain === app && r.task_id === id), r = asked ?? rows.find(r => r.task_id.startsWith("3299584d"));
-  listRuns(r.domain);
-  $("run").value = r.task_id;
+  const [, run, k] = decodeURIComponent(location.hash.slice(1)).match(/^(.*?)(?:\/(\d*))?$/);
+  const asked = rows.find(r => r.run === run) ?? rows.find(r => r.run === FIRST + run);
+  const r = asked ?? rows.find(r => r.run.startsWith(FIRST) && r.task_id.startsWith("3299584d"));
+  list(r);
   open(r, asked ? (parseInt(k) || 1) - 1 : 0);
 }
 
-$("app").onchange = e => { listRuns(e.target.value); $("run").onchange(); };
-$("run").onchange = () => open(rows.find(r => r.domain === $("app").value && r.task_id === $("run").value));
+const choose = r => { list(r); open(r); };
+$("archive").onchange = e => { // stay on the same task or app if the archive has it
+  const there = rows.filter(r => archive(r) === e.target.value), [, app, id] = $("run").value.split("/");
+  choose(there.find(r => r.task_id === id) ?? there.find(r => r.domain === app) ?? there[0]);
+};
+$("app").onchange = e => choose(rows.find(r => archive(r) === $("archive").value && r.domain === e.target.value));
+$("run").onchange = e => choose(rows.find(r => r.run === e.target.value));
 $("back").onclick = () => show(at - 1);
 $("next").onclick = () => show(at + 1);
 $("pos").oninput = e => show(Number(e.target.value));
@@ -264,7 +286,9 @@ window.onhashchange = fromAddress;
 
 try {
   rows = (await (await get("runs.jsonl")).text()).trim().split("\n").map(l => JSON.parse(l));
-  $("app").replaceChildren(...Object.keys(APPS).map(a => new Option(`${APPS[a]} (${rows.filter(r => r.domain === a).length})`, a)));
+  $("archive").replaceChildren(...[...new Set(rows.map(archive))].map(a => new Option(a)));
+  $("revision").textContent = REVISION.slice(0, 8);
+  $("revision").href = `${SOURCE}/tree/${REVISION}`;
   fromAddress();
 } catch (e) {
   $("about").className = "bad";
