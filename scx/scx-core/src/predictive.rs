@@ -6,7 +6,7 @@ use super::{
         hash32, hybrid_decode, hybrid_encode, hybrid_extra_bits, BitReader, BitWriter, ByteReader,
     },
     key,
-    rans::{self, FlatTables, MultiDecoder, MultiEncoder, Table},
+    rans::{self, MultiEncoder, QuadDecoder, Table},
     Image, Stats,
 };
 
@@ -112,7 +112,7 @@ pub(super) fn batch(planes: &[&[u8]], w: usize, rows: usize) -> Option<Vec<u8>> 
 pub(super) const MAGIC: &[u8] = b"SCH1";
 const LIMIT: usize = 32 << 20;
 const NT: usize = 192;
-const SCALE: u32 = 11;
+const SCALE: u32 = rans::QUAD_SCALE;
 pub(super) fn dims(data: &[u8]) -> Result<(usize, usize, usize), String> {
     let mut r = ByteReader::new(data);
     if r.bytes(4)? != MAGIC {
@@ -168,22 +168,34 @@ impl Write {
     }
 }
 struct Read<'a> {
-    codes: MultiDecoder<'a, 4>,
+    codes: QuadDecoder<'a>,
     bits: BitReader<'a>,
-    flat: FlatTables,
     k: usize,
 }
 impl Read<'_> {
+    /// The next value; `codes.load()` once per four.
     #[inline(always)]
     fn get(&mut self, t: usize) -> usize {
-        let v = self.codes.get_flat(self.k & 3, &self.flat, t) as u32;
+        let v = self.lane(0, t);
+        self.codes.turn();
+        v
+    }
+    /// `lane(0)`, `lane(1)`, ... give the same values as calls of `get`; turn the lanes as often afterwards.
+    #[inline(always)]
+    fn lane(&mut self, j: usize, t: usize) -> usize {
+        let v = self.codes.get(j, t) as u32;
         self.k += 1;
         if v < 16 {
             v as usize
         } else {
-            hybrid_decode(v, self.bits.get(hybrid_extra_bits(v))) as usize
+            large(&mut self.bits, v)
         }
     }
+}
+/// A value of 16 or more. Out of line: these are the rare ones, and the bit reader would take the loop's registers.
+#[inline(never)]
+fn large(bits: &mut BitReader, v: u32) -> usize {
+    hybrid_decode(v, bits.get(hybrid_extra_bits(v))) as usize
 }
 #[inline(always)]
 fn g(x: u32) -> i32 {
@@ -202,82 +214,61 @@ fn unzig(x: usize) -> i32 {
     (x >> 1) as i32 ^ -(x as i32 & 1)
 }
 
-#[derive(Copy, Clone)]
-struct Near(u32, u32, u32);
+/// A pixel, and its green, red minus green and blue minus green.
+#[derive(Copy, Clone, Default)]
+struct Colour {
+    key: u32,
+    g: i32,
+    r: i32,
+    b: i32,
+}
+impl Colour {
+    #[inline(always)]
+    fn of(key: u32) -> Self {
+        let g = g(key);
+        Self { key, g, r: (key & 255) as i32 - g, b: (key >> 16) as i32 - g }
+    }
+}
+/// The pixels left, above and above left.
+#[derive(Copy, Clone, Default)]
+struct Near {
+    l: Colour,
+    u: Colour,
+    d: Colour,
+}
 impl Near {
     #[inline(always)]
     fn read(p: impl Pixels, i: usize, w: usize) -> Self {
-        let at = |d| if i >= d { p.pixel(i - d) } else { 0 };
-        Self(at(1), at(w), at(w + 1))
+        let at = |d| Colour::of(if i >= d { p.pixel(i - d) } else { 0 });
+        Self { l: at(1), u: at(w), d: at(w + 1) }
     }
+    // Sums of comparisons, not branches: most outcomes are close to random.
     #[inline(always)]
     fn ctx(self, last: usize) -> usize {
-        let Self(l, u, d) = self;
-        let a = (g(l) - g(d)).abs() + (g(u) - g(d)).abs();
-        let level = if a == 0 {
-            0
-        } else if a < 12 {
-            1
-        } else if a < 90 {
-            2
-        } else {
-            3
-        };
-        level
-            + 4 * (if l == u {
-                0
-            } else if l == d || u == d {
-                1
-            } else {
-                2
-            })
-            + 12 * last
+        let Self { l, u, d } = self;
+        let a = (l.g - d.g).abs() + (u.g - d.g).abs();
+        let level = (a > 0) as usize + (a >= 12) as usize + (a >= 90) as usize;
+        // 0: l is u. 1: one of them is d. 2: three colours.
+        let edge = (l.key != u.key) as usize * (1 + ((l.key != d.key) & (u.key != d.key)) as usize);
+        level + 4 * edge + 12 * last
     }
     // Reversible green, red-minus-green, blue-minus-green prediction.
     #[inline(always)]
     fn pred<const C: usize>(self, eg: usize, er: usize) -> (i32, usize) {
-        let val = |v| {
-            if C == 1 {
-                g(v)
-            } else {
-                ((v >> (8 * C)) & 255u32) as i32 - g(v)
-            }
-        };
-        let d = val(self.2);
-        let side = |v| if C == 1 { val(v) } else { d + wrap(val(v) - d) };
-        let (l, u) = (side(self.0), side(self.1));
-        let a = ((l - d).abs() + (u - d).abs() + 1).ilog2() as usize;
+        let val = |c: Colour| [c.r, c.g, c.b][C];
+        let d = val(self.d);
+        let side = |c| if C == 1 { val(c) } else { d + wrap(val(c) - d) };
+        let (l, u) = (side(self.l), side(self.u));
+        let a = 31 - (((l - d).abs() + (u - d).abs() + 1) as u32).leading_zeros() as usize;
         let ctx = if C == 1 {
-            60 + a
-                + 9 * (if l == u {
-                    0
-                } else if l == d || u == d {
-                    1
-                } else if (l - d) * (u - d) > 0 {
-                    2
-                } else {
-                    3
-                })
+            // 0: l is u. 1: one of them is d. 2: both on one side of d. 3: d is between them.
+            let apart = ((l != d) & (u != d)) as usize;
+            60 + a + 9 * (l != u) as usize * (1 + apart * (1 + ((l > d) != (u > d)) as usize))
         } else {
-            let base = if C == 0 {
-                96
-            } else if er == 0 {
-                128
-            } else {
-                160
-            };
-            base + a.min(7)
-                + 8 * (if eg == 0 {
-                    0
-                } else if eg < 6 {
-                    1
-                } else if eg < 38 {
-                    2
-                } else {
-                    3
-                })
+            let base = if C == 0 { 96 } else { 128 + 32 * (er != 0) as usize };
+            base + a.min(7) + 8 * ((eg > 0) as usize + (eg >= 6) as usize + (eg >= 38) as usize)
         };
-        ((l + u - d).clamp(l.min(u), l.max(u)), ctx)
+        ((l + u - d).max(l.min(u)).min(l.max(u)), ctx)
     }
 }
 fn label(t: usize) -> usize {
@@ -298,9 +289,12 @@ impl History {
         if t == 6 {
             self.older = d;
         }
-        if t == 8 || t == 7 && r > 0 {
-            let k = if t == 8 { 11 } else { r };
-            self.recent[..=k].rotate_right(1);
+        // The usual shift has a fixed size.
+        if t == 8 {
+            self.recent.copy_within(..11, 1);
+            self.recent[0] = d;
+        } else if t == 7 && r > 0 {
+            self.recent.copy_within(..r, 1);
             self.recent[0] = d;
         }
     }
@@ -339,13 +333,13 @@ fn choose(
         }
     }
     let v = p.pixel(i);
-    if i > 0 && v == nb.0 {
+    if i > 0 && v == nb.l.key {
         let l = len(1);
         if l >= a.0 {
             a = (l, 1, if l == 1 { 1 } else { 3 }, 0);
         }
     }
-    if i >= w && v == nb.1 {
+    if i >= w && v == nb.u.key {
         let l = len(w);
         if l > a.0 {
             a = (l, w, if l == 1 { 2 } else { 4 }, 0);
@@ -402,7 +396,7 @@ fn choose(
         return a;
     }
     // Thin the index in textured areas where prediction is cheaper.
-    if a.0 == 0 && i & 3 != 0 && (g(nb.0) - g(nb.1)).abs() >= 5 {
+    if a.0 == 0 && i & 3 != 0 && (nb.l.g - nb.u.g).abs() >= 5 {
         return a;
     }
     for pos in insert(index, p, i) {
@@ -426,7 +420,7 @@ fn choose(
         } else if l >= a.0 + 3 {
             if d % frame == 0 {
                 a = (l, d, 6, d / frame - 2);
-            } else if l >= 6 || d <= w * 8 || nb.0 != nb.1 {
+            } else if l >= 6 || d <= w * 8 || nb.l.key != nb.u.key {
                 a = (l, d, 8, 0);
             }
         }
@@ -561,66 +555,78 @@ fn reconstruct<const CHECK: bool>(data: &[u8], expected: impl Pixels, verify: bo
         }
         tabs.push(t);
     }
-    let flat = FlatTables::new(&tabs, SCALE)?;
     let m = rd.u32()? as usize;
-    let codes = MultiDecoder::new(rd.bytes(m)?);
+    let codes = QuadDecoder::new(rd.bytes(m)?, &tabs)?;
     let m = rd.u32()? as usize;
     let bits = BitReader::new(rd.bytes(m)?);
     if rd.pos != payload.len() {
         return Err("trailing history bytes".into());
     }
-    let mut s = Read {
-        codes,
-        bits,
-        flat,
-        k: 0,
-    };
+    let mut s = Read { codes, bits, k: 0 };
     let mut h = History::default();
-    let mut p = if CHECK {
-        Vec::new()
-    } else {
-        Vec::with_capacity(n * 3)
-    };
+    let mut p: Vec<u8> = Vec::with_capacity(if CHECK { 0 } else { n * 3 });
+    let mut room = 0; // up to this pixel, `p` has space for a short copy
     let mut i = 0;
     let mut last = 0;
+    let mut nb = Near::default();
     while i < n {
-        let nb = if CHECK {
-            Near::read(expected, i, w)
-        } else {
-            Near::read(p.as_slice(), i, w)
-        };
-        let t = s.get(nb.ctx(last));
-        last = label(t);
-        if t == 0 {
-            let (pr, c) = nb.pred::<1>(0, 0);
-            let eg = s.get(c);
-            let green = pr.wrapping_add(unzig(eg)) as u8;
-            let (pr, c) = nb.pred::<0>(eg, 0);
-            let er = s.get(c);
-            let red = (green as i32 + pr).wrapping_add(unzig(er)) as u8;
-            let (pr, c) = nb.pred::<2>(eg, er);
-            let eb = s.get(c);
-            if (eg | er | eb) > 255 {
-                return Err("invalid residual".into());
-            }
-            let rgb = [red, green, (green as i32 + pr).wrapping_add(unzig(eb)) as u8];
+        if !CHECK && i >= room {
+            // In small steps, so that the zeroing stays in the cache.
+            p.resize((3 * i + 4096).min(3 * n), 0);
+            room = if p.len() == 3 * n { n } else { p.len() / 3 - 16 };
+        }
+        s.codes.load();
+        let t = s.lane(0, nb.ctx(last));
+        if t < 3 {
+            let px = if t == 0 {
+                last = 0;
+                let (pr, c) = nb.pred::<1>(0, 0);
+                let eg = s.lane(1, c);
+                let g = (pr.wrapping_add(unzig(eg)) & 255) as i32;
+                let (pr, c) = nb.pred::<0>(eg, 0);
+                let er = s.lane(2, c);
+                let r = (g + pr).wrapping_add(unzig(er)) & 255;
+                let (pr, c) = nb.pred::<2>(eg, er);
+                let eb = s.lane(3, c);
+                let b = (g + pr).wrapping_add(unzig(eb)) & 255;
+                if (eg | er | eb) > 255 {
+                    return Err("invalid residual".into());
+                }
+                Colour { key: (r | g << 8 | b << 16) as u32, g, r: r - g, b: b - g }
+            } else {
+                last = 1;
+                s.codes.turn();
+                if i < if t == 1 { 1 } else { w } {
+                    return Err("invalid match".into());
+                }
+                if t == 1 { nb.l } else { nb.u }
+            };
             if CHECK {
-                if expected.tail(i)[..3] != rgb {
-                    return Err("literal mismatch".into());
+                if expected.pixel(i) != px.key {
+                    return Err("pixel mismatch".into());
                 }
             } else {
-                p.extend_from_slice(&rgb);
+                p[3 * i..3 * i + 3].copy_from_slice(&px.key.to_le_bytes()[..3]);
             }
             i += 1;
+            // The next pixel's neighbours: two are at hand. Reading back what was just written is slow.
+            let above = match i.checked_sub(w) {
+                Some(j) if CHECK => expected.pixel(j),
+                Some(j) => p.as_slice().pixel(j),
+                None => 0,
+            };
+            nb = Near { l: px, u: Colour::of(above), d: nb.u };
         } else {
             if t > 8 {
                 return Err("invalid copy".into());
             }
-            let l = if t < 3 { 1 } else { s.get(48 + t).saturating_add(2) };
+            last = label(t);
+            s.codes.turn();
+            let l = s.get(48 + t).saturating_add(2);
             let r = if t == 6 || t == 7 { s.get(43 + t) } else { 0 };
             let d = match t {
-                1 | 3 => 1,
-                2 | 4 => w,
+                3 => 1,
+                4 => w,
                 5 => frame,
                 6 if r.saturating_add(2) <= i / frame => (r + 2) * frame,
                 7 if r < 12 => h.recent[r],
@@ -646,23 +652,37 @@ fn reconstruct<const CHECK: bool>(data: &[u8], expected: impl Pixels, verify: bo
                     return Err("copy mismatch".into());
                 }
             } else {
-                // Grow the initialized prefix. Each iteration can double
-                // the source span for an overlapping periodic copy.
-                let start = 3 * (i - d);
-                let end = 3 * (i + l);
-                if l <= d {
-                    p.extend_from_within(start..start + 3 * l);
-                } else if d == 1 && p[start] == p[start + 1] && p[start] == p[start + 2] {
-                    p.resize(end, p[start]);
-                }
-                while p.len() < end {
-                    let take = (end - p.len()).min(p.len() - start);
-                    p.extend_from_within(start..start + take);
+                let (from, to, end) = (3 * (i - d), 3 * i, 3 * (i + l));
+                if l <= 16 && (d >= 16 || t == 3) && to + 48 <= p.len() {
+                    // Most copies are short. A fixed size is faster; what is too much gets overwritten.
+                    let mut px = [0u8; 48];
+                    if t == 3 {
+                        for x in px.chunks_exact_mut(3) {
+                            x.copy_from_slice(&nb.l.key.to_le_bytes()[..3]);
+                        }
+                    } else {
+                        px.copy_from_slice(&p[from..from + 48]);
+                    }
+                    p[to..to + 48].copy_from_slice(&px);
+                } else if l <= d && end <= p.len() {
+                    p.copy_within(from..from + 3 * l, to);
+                } else {
+                    // Each iteration can double the source span for an
+                    // overlapping periodic copy.
+                    p.truncate(to);
+                    while p.len() < end {
+                        let take = (end - p.len()).min(p.len() - from);
+                        p.extend_from_within(from..from + take);
+                    }
+                    room = 0;
                 }
             }
             i += l;
+            if i < n {
+                nb = if CHECK { Near::read(expected, i, w) } else { Near::read(p.as_slice(), i, w) };
+            }
         }
-        if s.codes.overrun || s.bits.overrun || s.k >= LIMIT + 4 {
+        if !s.codes.ok() || s.bits.overrun || s.k >= LIMIT + 4 {
             return Err("damaged entropy stream".into());
         }
     }

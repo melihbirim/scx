@@ -584,3 +584,98 @@ impl<'a, const K: usize> MultiDecoder<'a, K> {
         (e & 0xFF) as usize
     }
 }
+
+/// Decoder of a 4-lane stream with up to 256 tables of up to 64 symbols at precision `QUAD_SCALE`, for a loop
+/// that waits for every symbol. All fields fit in registers as long as nothing takes a reference to them.
+pub struct QuadDecoder<'a> {
+    x: [u32; 4],
+    buf: &'a [u8],
+    bits: usize, // position in `buf`, in bits
+    next: u64,   // the bytes from there on, the first one on top
+    seen: u8,    // all symbols together
+    // Symbol and lane step apart: the next lookup waits for the symbol only, and a byte per slot fits the cache.
+    syms: Box<[[u8; 1 << QUAD_SCALE]; 256]>,
+    steps: Box<[[u32; 64]; 256]>, // freq | start << 16
+}
+pub const QUAD_SCALE: u32 = 11;
+/// In `syms` of an empty table, which no valid stream uses.
+const EMPTY: u8 = 64;
+
+impl<'a> QuadDecoder<'a> {
+    pub fn new(buf: &'a [u8], tables: &[Table]) -> Result<Self, String> {
+        let mut d = QuadDecoder {
+            x: [0; 4],
+            buf,
+            bits: 128,
+            next: 0,
+            seen: 0,
+            syms: vec![[EMPTY; 1 << QUAD_SCALE]; 256].try_into().unwrap(),
+            steps: vec![[0; 64]; 256].try_into().unwrap(),
+        };
+        for (x, b) in d.x.iter_mut().zip(buf.chunks_exact(4)) {
+            *x = u32::from_be_bytes(b.try_into().unwrap());
+        }
+        // From here on every state stays in this range, so `get` needs no other check.
+        if d.x.iter().any(|x| !(RANS_L..RANS_L << 8).contains(x)) || tables.len() > 256 {
+            return Err("damaged entropy stream".into());
+        }
+        for (ti, t) in tables.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
+            if t.scale != QUAD_SCALE || t.freq.len() > 64 {
+                return Err("table precision mismatch".into());
+            }
+            for (s, (&start, &f)) in t.start.iter().zip(&t.freq).enumerate() {
+                d.syms[ti][start as usize..(start + f) as usize].fill(s as u8);
+                d.steps[ti][s] = f | start << 16;
+            }
+        }
+        Ok(d)
+    }
+    /// Get ready for up to four symbols: they take at most 8 bytes.
+    #[inline(always)]
+    pub fn load(&mut self) {
+        let p = self.bits >> 3;
+        self.next = match self.buf.get(p..p + 8) {
+            Some(b) => u64::from_be_bytes(b.try_into().unwrap()),
+            None => last_bytes(self.buf, p),
+        };
+    }
+    /// Decode with lane `j` from table `t`.
+    #[inline(always)]
+    pub fn get(&mut self, j: usize, t: usize) -> usize {
+        let x = self.x[j];
+        let slot = x & ((1 << QUAD_SCALE) - 1);
+        let s = self.syms[t & 255][slot as usize];
+        let e = self.steps[t & 255][s as usize & 63];
+        let x = (e & 0xFFFF).wrapping_mul(x >> QUAD_SCALE).wrapping_add(slot).wrapping_sub(e >> 16);
+        // 0, 8 or 16 bits to get back to RANS_L or more
+        let n = x.leading_zeros().wrapping_sub(1) & 24;
+        self.x[j] = x << n | (self.next >> 1 >> (63 - n)) as u32;
+        self.next <<= n;
+        self.bits += n as usize;
+        self.seen |= s;
+        (s & 63) as usize
+    }
+    /// The next lane becomes lane 0: fixed lane numbers keep the states in registers.
+    #[inline(always)]
+    pub fn turn(&mut self) {
+        let [a, b, c, d] = self.x;
+        self.x = [b, c, d, a];
+    }
+    /// False after a symbol from an empty table or from behind the end.
+    #[inline(always)]
+    pub fn ok(&self) -> bool {
+        self.seen & EMPTY == 0 && self.bits <= 8 * self.buf.len()
+    }
+    /// True if the stream ended where the encoder started, as in `MultiDecoder`.
+    #[inline(always)]
+    pub fn at_end(&self) -> bool {
+        self.ok() && self.bits == 8 * self.buf.len() && self.x.iter().all(|&x| x == RANS_L)
+    }
+}
+
+/// Up to 7 bytes from `p` on, then zeros. By value and out of line, for the registers' sake.
+#[cold]
+#[inline(never)]
+fn last_bytes(buf: &[u8], p: usize) -> u64 {
+    (0..8).fold(0, |v, k| v << 8 | *buf.get(p + k).unwrap_or(&0) as u64)
+}
