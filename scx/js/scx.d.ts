@@ -47,6 +47,7 @@ export function scxToURL(src: ScxSource): Promise<string>;
 export function defineScxImg(tag?: string): void;
 
 export interface OptimizeResult { blob: Blob; type: string; before: number; after: number }
-/** Make an image smaller for the web; never bigger. PNG: lossless WebP, unless it has
- *  transparency. JPEG: browser lossy WebP if smaller. Everything else: as is. Browser only. */
+/** Make an image smaller for the web; never bigger. PNG: lossless WebP, same pixels;
+ *  some PNGs with transparency stay as is (see the README). JPEG: browser lossy WebP if smaller.
+ *  Everything else: as is. Browser only. */
 export function optimize(file: Blob, options?: { quality?: number; level?: 0 | 1 | 2 | 3 | 4 }): Promise<OptimizeResult>;

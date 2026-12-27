@@ -266,25 +266,96 @@ export function defineScxImg(tag = "scx-img") {
   });
 }
 
+// RGBA of a PNG file, exact also where it is transparent (a canvas is not: it stores premultiplied
+// alpha). null for what a plain 8-bit WebP can't show the same way (16 bits per sample, animation,
+// a color profile, an unusual gamma, EXIF, over 16384 pixels wide or high) and for interlaced
+// files. The browser has read the file before, so chunk checksums are not looked at. Throws on bad data.
+async function pngPixels(file) {
+  const b = new Uint8Array(await file.arrayBuffer()), v = new DataView(b.buffer);
+  const w = v.getUint32(16), h = v.getUint32(20), depth = b[24], color = b[25], interlaced = b[28];
+  const samples = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[color];
+  if (!samples || depth > 8 || interlaced || w > 16384 || h > 16384) return null;
+  let pal = [], trns = [];
+  const idat = [];
+  for (let p = 8, n; p + 12 <= b.length; p += 12 + n) {
+    n = v.getUint32(p);
+    const type = String.fromCharCode(...b.subarray(p + 4, p + 8)), d = b.subarray(p + 8, p + 8 + n);
+    if (type === "IDAT") idat.push(d);
+    else if (type === "PLTE") pal = d;
+    else if (type === "tRNS") trns = d;
+    else if (["iCCP", "cICP", "eXIf", "acTL"].includes(type) || (type === "gAMA" && v.getUint32(p + 8) !== 45455)) return null;
+  }
+  const inflated = new Blob(idat).stream().pipeThrough(new DecompressionStream("deflate"));
+  const raw = new Uint8Array(await new Response(inflated).arrayBuffer());
+  const stride = Math.ceil((w * samples * depth) / 8), bpp = Math.ceil((samples * depth) / 8);
+  if (raw.length !== (stride + 1) * h) return null;
+  const out = new Uint8Array(w * h * 4), max = (1 << depth) - 1;
+  // tRNS of gray and RGB: the one transparent color, 16 bits per sample
+  const clear = color === 0 || color === 2 ? Array.from({ length: trns.length >> 1 }, (_, i) => (trns[2 * i] << 8) | trns[2 * i + 1]) : [];
+  let up = new Uint8Array(stride);
+  for (let y = 0, o = 0; y < h; y++) {
+    const at = y * (stride + 1), filter = raw[at], row = raw.subarray(at + 1, at + 1 + stride);
+    if (filter > 4) return null;
+    for (let i = 0; filter && i < stride; i++) {
+      const l = i < bpp ? 0 : row[i - bpp], u = up[i];
+      if (filter === 1) row[i] += l;
+      else if (filter === 2) row[i] += u;
+      else if (filter === 3) row[i] += (l + u) >> 1;
+      else {
+        const c = i < bpp ? 0 : up[i - bpp], pl = Math.abs(u - c), pu = Math.abs(l - c), pc = Math.abs(l + u - 2 * c);
+        row[i] += pl <= pu && pl <= pc ? l : pu <= pc ? u : c;
+      }
+    }
+    up = row;
+    for (let x = 0; x < w; x++, o += 4) {
+      const i = x * samples;
+      if (color === 6) for (let k = 0; k < 4; k++) out[o + k] = row[i + k];
+      else if (color === 2) {
+        for (let k = 0; k < 3; k++) out[o + k] = row[i + k];
+        out[o + 3] = clear.length && clear.every((c, k) => c === row[i + k]) ? 0 : 255;
+      } else if (color === 4) {
+        out[o] = out[o + 1] = out[o + 2] = row[i];
+        out[o + 3] = row[i + 1];
+      } else {
+        const s = (row[(x * depth) >> 3] >> (8 - depth - ((x * depth) & 7))) & max;
+        if (color === 3) {
+          if (3 * s >= pal.length) return null;
+          for (let k = 0; k < 3; k++) out[o + k] = pal[3 * s + k];
+          out[o + 3] = trns[s] ?? 255;
+        } else {
+          out[o] = out[o + 1] = out[o + 2] = (s * 255) / max;
+          out[o + 3] = clear[0] === s ? 0 : 255;
+        }
+      }
+    }
+  }
+  return out;
+}
+
 /** Make an image file smaller for the web. Browser only. Never returns a bigger file.
- *  PNG: lossless WebP (same pixels); a PNG with transparency is returned as is. JPEG: the
+ *  PNG: lossless WebP (same pixels). With transparency, a PNG that is interlaced, animated, has 16
+ *  bits per sample, a color profile, an unusual gamma or EXIF is returned as is. JPEG: the
  *  browser's lossy WebP at `quality`, kept only if smaller (Safari can't encode WebP: the JPEG
  *  stays). SVG and anything else: returned as is.
  *  Returns { blob, type, before, after }. */
 export async function optimize(file, { quality = 0.85, level = 1 } = {}) {
   const keep = { blob: file, type: file.type, before: file.size, after: file.size };
   if (file.type !== "image/png" && file.type !== "image/jpeg") return keep;
-  // ponytail: pixels come through a 2D canvas, which stores premultiplied alpha and so changes the
-  // colors of transparent pixels. Only opaque PNGs are exact; the others stay PNG. A PNG decoder in
-  // the wasm would let them shrink too.
+  // the canvas is exact only for opaque pixels; pngPixels reads the PNGs with others
   const bmp = await createImageBitmap(file, { premultiplyAlpha: "none", colorSpaceConversion: "none" });
   const c = canvas(bmp.width, bmp.height), ctx = c.getContext("2d");
   ctx.drawImage(bmp, 0, 0);
   bmp.close();
   let blob;
   if (file.type === "image/png") {
-    const { data } = ctx.getImageData(0, 0, c.width, c.height);
-    for (let i = 3; i < data.length; i += 4) if (data[i] !== 255) return keep;
+    let { data } = ctx.getImageData(0, 0, c.width, c.height);
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i] === 255) continue;
+      const exact = await pngPixels(file).catch(() => null);
+      if (exact?.length !== data.length) return keep;
+      data = exact;
+      break;
+    }
     const [, enc] = await tools();
     blob = new Blob([enc.webp(data, c.width, c.height, 4, level)], { type: "image/webp" });
   } else {
