@@ -36,7 +36,7 @@ from typing import Iterator, Optional, Union
 import numpy as np
 
 __all__ = ["encode", "decode", "info", "encode_webp", "encode_rgb_batch", "SequenceWriter", "SequenceReader", "StreamEncoder", "recover", "ScxError"]
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
 _OK, _ERR_ARG, _ERR_CORRUPT, _ERR_INTERNAL, _END = 0, 1, 2, 3, 4
 
