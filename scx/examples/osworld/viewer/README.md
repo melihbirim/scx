@@ -8,7 +8,7 @@ app_file: index.html
 license: bsd-3-clause
 datasets:
 - m1im/osworld-verified-scx
-short_description: Step through 361 computer-use agent runs
+short_description: Step through 399 computer-use agent runs
 ---
 
 Pick a run and step through its screenshots and actions. Nothing to install.

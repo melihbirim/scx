@@ -19,9 +19,11 @@ outputs: `corpus2/`, `bench.py`.
 | One lossless WebP per screenshot | 283 | 22.4 | |
 | The original PNGs | 405 | 82.0 | |
 
-- As files: 3.54 GB of PNG to 351 MB, 10x smaller, action logs included. The published dataset was written
-  by an older version: 405 MB, 1.3x to 60.6x smaller per run, median 7.9x.
-  [Dataset](https://huggingface.co/datasets/m1im/osworld-verified-scx),
+- As files: 3.54 GB of PNG to 351 MB, 10x smaller, action logs included. Screenshots alone: 1.3x to 71.5x
+  smaller per run, median 9.2x.
+- Long runs: the 38 runs of `claude-4-sonnet-20250514-100steps.zip` with 60 or more screenshots, 3,091 in all.
+  922 MB of PNG to 59 MB, 15.7x smaller. Per run 2.6x to 63.3x, median 21.0x.
+- Both are published, 399 runs in 411 MB: [dataset](https://huggingface.co/datasets/m1im/osworld-verified-scx),
   [viewer](https://huggingface.co/spaces/m1im/osworld-agent-runs), scripts in `scx/examples/osworld`.
 - One WebP per screenshot on OSWorld is measured on every 8th screenshot (1,094).
 - Group mode codes full desktops as SCH1 blocks, recordings with few colours (all of GUI-360) as SCX7 blocks.

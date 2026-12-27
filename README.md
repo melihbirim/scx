@@ -49,7 +49,7 @@ Anything that takes screenshots all the time.
   1080p is ~40 MB instead of ~283 MB as one WebP per screenshot. Storing these runs is SCX's goal.
   - `scx pack runs/` makes one file per run, in step order, and checks every frame. 361
     [OSWorld runs](https://huggingface.co/datasets/m1im/osworld-verified-scx): 3.54 GB of PNG to
-    351 MB (405 MB as published, by an older version). [Step through them](https://huggingface.co/spaces/m1im/osworld-agent-runs).
+    351 MB. [Step through them](https://huggingface.co/spaces/m1im/osworld-agent-runs), and through 38 longer runs.
     From Python: `SequenceWriter(group=60)`.
   - Against `zstd -19 --long=30` on raw frames: 26% smaller in total, and smaller on 310 of the
     361 runs. SCX encodes 7 to 20x faster.
