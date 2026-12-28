@@ -106,7 +106,7 @@ pub(super) fn batch(planes: &[&[u8]], w: usize, rows: usize) -> Option<Vec<u8>> 
     if dims(&data).ok()? != (w, height, rows) {
         return None;
     }
-    reconstruct::<true>(&data, p, true).ok()?;
+    reconstruct::<true>(&data, p, true, usize::MAX).ok()?;
     Some(data)
 }
 pub(super) const MAGIC: &[u8] = b"SCH1";
@@ -299,6 +299,17 @@ impl History {
         }
     }
 }
+#[cfg(feature = "seek-experiments")]
+thread_local! {
+    /// For measurements: false keeps every copy within one frame's distance.
+    pub(super) static FAR: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+fn far() -> bool {
+    #[cfg(feature = "seek-experiments")]
+    return FAR.get();
+    #[cfg(not(feature = "seek-experiments"))]
+    true
+}
 type Slots = [[u32; 4]];
 #[inline(always)]
 fn insert(index: &mut Slots, p: impl Pixels, i: usize) -> [u32; 4] {
@@ -318,6 +329,7 @@ fn choose(
     frame: usize,
     h: &History,
     nb: Near,
+    far: bool,
 ) -> (usize, usize, usize, usize) {
     let n = p.count();
     let len = |d| p.span(i, d, (n - i).min(65535));
@@ -355,7 +367,7 @@ fn choose(
         if d == 0 {
             break;
         }
-        if !prefix(d) {
+        if !prefix(d) || (d > frame && !far) {
             continue;
         }
         let l = len(d);
@@ -367,7 +379,7 @@ fn choose(
             break;
         }
     }
-    if i >= 2 * frame && a.0 < 96 {
+    if i >= 2 * frame && a.0 < 96 && far {
         for d in [
             h.older,
             if h.older == 2 * frame {
@@ -404,7 +416,7 @@ fn choose(
             break;
         }
         let d = i + 1 - pos as usize;
-        if d == a.1 || d == 1 || d == w || d == frame || !prefix(d) {
+        if d == a.1 || d == 1 || d == w || d == frame || !prefix(d) || (d > frame && !far) {
             continue;
         }
         // A candidate must improve the current span.
@@ -467,6 +479,7 @@ fn encode_pixels(p: impl Pixels, w: usize, height: usize, rows: usize) -> Option
     };
     let mut h = History::default();
     let mut index = vec![[0; 4]; 1 << 17];
+    let far = far();
     let mut st = Stats::default();
     let n = w * height;
     let mut i = 0;
@@ -476,7 +489,7 @@ fn encode_pixels(p: impl Pixels, w: usize, height: usize, rows: usize) -> Option
             return None;
         }
         let nb = Near::read(p, i, w);
-        let (l, d, t, r) = choose(&mut index, p, i, w, w * rows, &h, nb);
+        let (l, d, t, r) = choose(&mut index, p, i, w, w * rows, &h, nb, far);
         out.put(nb.ctx(last), t);
         last = label(t);
         if t == 0 {
@@ -531,16 +544,20 @@ pub(super) fn verify(data: &[u8], expected: &[u8], w: usize, h: usize) -> Result
     if (x, y) != (w, h) || expected.len() != 3 * w * h {
         return Err("verification geometry".into());
     }
-    reconstruct::<true>(data, expected, true).map(|_| ())
+    reconstruct::<true>(data, expected, true, usize::MAX).map(|_| ())
 }
 /// `verify` = false skips the checksum, for fuzzing.
 pub(super) fn decode(data: &[u8], verify: bool) -> Result<Image, String> {
-    reconstruct::<false>(data, &[][..], verify)
+    reconstruct::<false>(data, &[][..], verify, usize::MAX)
 }
-fn reconstruct<const CHECK: bool>(data: &[u8], expected: impl Pixels, verify: bool) -> Result<Image, String> {
+/// The first `frames` frames of the block, as one image.
+#[cfg(feature = "seek-experiments")]
+pub(super) fn decode_first(data: &[u8], frames: usize) -> Result<Image, String> {
+    reconstruct::<false>(data, &[][..], true, frames)
+}
+/// The block's size and its streams, after the checksum.
+fn open(data: &[u8], verify: bool) -> Result<(usize, usize, usize, Read<'_>), String> {
     let (w, height, rows) = dims(data)?;
-    let n = w * height;
-    let frame = w * rows;
     let (payload, sum) = data.split_at(data.len() - 4);
     if hash32(payload) != u32::from_le_bytes(sum.try_into().unwrap()) && verify {
         return Err("history checksum".into());
@@ -562,7 +579,15 @@ fn reconstruct<const CHECK: bool>(data: &[u8], expected: impl Pixels, verify: bo
     if rd.pos != payload.len() {
         return Err("trailing history bytes".into());
     }
-    let mut s = Read { codes, bits, k: 0 };
+    Ok((w, height, rows, Read { codes, bits, k: 0 }))
+}
+/// `frames` below the block's count stops there: nothing after it is decoded or checked.
+fn reconstruct<const CHECK: bool>(data: &[u8], expected: impl Pixels, verify: bool, frames: usize) -> Result<Image, String> {
+    let (w, height, rows, mut s) = open(data, verify)?;
+    let all = w * height;
+    let frame = w * rows;
+    let height = height.min(rows.saturating_mul(frames.max(1)));
+    let n = w * height;
     let mut h = History::default();
     let mut p: Vec<u8> = Vec::with_capacity(if CHECK { 0 } else { n * 3 });
     let mut room = 0; // up to this pixel, `p` has space for a short copy
@@ -641,9 +666,10 @@ fn reconstruct<const CHECK: bool>(data: &[u8], expected: impl Pixels, verify: bo
                 }
                 _ => return Err("history rank".into()),
             };
-            if d == 0 || d > i || l > n - i || l > 65535 {
+            if d == 0 || d > i || l > all - i || l > 65535 {
                 return Err("invalid match".into());
             }
+            let l = l.min(n - i); // a copy can run into the frames that are not asked for
             h.update(t, d, r);
             if CHECK {
                 // Prefix [0,i) is verified. Equality at distance d proves
@@ -686,7 +712,7 @@ fn reconstruct<const CHECK: bool>(data: &[u8], expected: impl Pixels, verify: bo
             return Err("damaged entropy stream".into());
         }
     }
-    if !s.codes.at_end() {
+    if n == all && !s.codes.at_end() {
         return Err("damaged entropy stream".into());
     }
     Ok(Image {
@@ -695,6 +721,354 @@ fn reconstruct<const CHECK: bool>(data: &[u8], expected: impl Pixels, verify: bo
         channels: 3,
         data: p,
     })
+}
+
+/// Why a `Seeker` stopped.
+pub(super) enum Stop {
+    /// The block is sound, but this reader cannot go on: decode the whole block instead.
+    Far,
+    Bad(String),
+}
+impl From<&str> for Stop {
+    fn from(e: &str) -> Self {
+        Stop::Bad(e.into())
+    }
+}
+/// What a frame replaced in the frame before it: with it, a frame becomes its neighbour and back.
+#[derive(Default)]
+struct Log {
+    /// first pixel, pixels, byte offset in `px`; in pixel order
+    spans: Vec<[u32; 3]>,
+    px: Vec<u8>,
+    /// where the last span ends
+    end: usize,
+}
+impl Log {
+    /// Before pixels `j..j + n` of `p` are written. Called in rising order of `j`, so `end`, the end of the
+    /// last span, tells whether there is anything to do. Saves `AHEAD` pixels at least: a pixel that follows
+    /// a new one is mostly new too, and one that is not is saved as what it stays.
+    #[inline(always)]
+    fn save(&mut self, p: &[u8], j: usize, n: usize, frame: usize) {
+        if j + n > self.end {
+            self.save_from(p, j.max(self.end), (j + n).max(j + Self::AHEAD).min(frame));
+        }
+    }
+    #[inline(never)]
+    fn save_from(&mut self, p: &[u8], a: usize, b: usize) {
+        match self.spans.last_mut() {
+            Some(s) if self.end == a => s[1] += (b - a) as u32,
+            _ => self.spans.push([a as u32, (b - a) as u32, self.px.len() as u32]),
+        }
+        self.px.extend_from_slice(&p[3 * a..3 * b]);
+        self.end = b;
+    }
+    const AHEAD: usize = 32;
+}
+/// Reads single frames of a block without building the block: one frame of memory, written over by the next
+/// frame. A pixel that a frame copies from the same place one frame up is already there, so it costs nothing.
+/// The frames must be asked for in rising order unless `keep` is set; then the reader also holds what each
+/// frame replaced (`Log`), can go back, and can follow copies from further up than one frame.
+pub(super) struct Seeker<'a> {
+    s: Read<'a>,
+    h: History,
+    w: usize,
+    frame: usize,
+    frames: usize,
+    /// The frame `view`; the pixel that a copy starts with can be read four bytes wide.
+    p: Vec<u8>,
+    done: usize,
+    view: usize,
+    last: usize,
+    nb: Near,
+    /// distance and pixels left of a copy that ran into the next frame
+    rest: (usize, usize),
+    keep: bool,
+    logs: Vec<Log>,
+    tmp: Vec<u8>,
+    todo: Vec<(usize, usize, usize, usize)>,
+    /// steps spent on looking up old pixels; a damaged block must not make this reader slower than a full decode
+    work: usize,
+}
+impl<'a> Seeker<'a> {
+    pub(super) fn new(data: &'a [u8], verify: bool, keep: bool) -> Result<Self, String> {
+        let (w, height, rows, s) = open(data, verify)?;
+        Ok(Seeker {
+            s,
+            h: History::default(),
+            w,
+            frame: w * rows,
+            frames: height / rows,
+            p: vec![0; 3 * w * rows + 1],
+            done: 0,
+            view: 0,
+            last: 0,
+            nb: Near::default(),
+            rest: (0, 0),
+            keep,
+            logs: Vec::new(),
+            tmp: Vec::new(),
+            todo: Vec::new(),
+            work: 0,
+        })
+    }
+    /// Bytes held besides the block: the frame and the logs.
+    pub(super) fn held(&self) -> usize {
+        self.p.len() + self.logs.iter().map(|l| l.px.len() + 12 * l.spans.len()).sum::<usize>()
+    }
+    /// The frame last asked for.
+    pub(super) fn pixels(&self) -> &[u8] {
+        &self.p[..3 * self.frame]
+    }
+    /// Frame `k`. After an error the reader is of no more use.
+    pub(super) fn frame(&mut self, k: usize) -> Result<&[u8], Stop> {
+        if k >= self.frames {
+            return Err("frame index out of range".into());
+        }
+        if k >= self.done {
+            self.show(self.done.saturating_sub(1))?;
+            while self.done <= k {
+                self.step()?;
+            }
+        }
+        self.show(k)?;
+        Ok(self.pixels())
+    }
+    fn show(&mut self, k: usize) -> Result<(), Stop> {
+        if k != self.view && !self.keep {
+            return Err(Stop::Far);
+        }
+        while self.view > k {
+            self.swap(self.view);
+            self.view -= 1;
+        }
+        while self.view < k {
+            self.view += 1;
+            self.swap(self.view);
+        }
+        Ok(())
+    }
+    fn swap(&mut self, f: usize) {
+        let log = &mut self.logs[f];
+        for &[j, n, at] in &log.spans {
+            let (j, n, at) = (3 * j as usize, 3 * n as usize, at as usize);
+            self.p[j..j + n].swap_with_slice(&mut log.px[at..at + n]);
+        }
+    }
+    /// Decode the next frame over the one before it.
+    fn step(&mut self) -> Result<(), Stop> {
+        // Each field on its own: the loop keeps them in registers, and a copy can borrow some of them.
+        let Seeker { s, h, p, logs, tmp, todo, work, .. } = self;
+        let (w, frame, f) = (self.w, self.frame, self.done);
+        let (base, n) = (f * frame, self.frames * frame);
+        let keep = self.keep && f > 0;
+        let p = &mut p[..];
+        let mut log = Log::default();
+        let mut copy = |p: &mut [u8], log: &mut Log, j: usize, d: usize, m: usize| -> Result<(), Stop> {
+            if d == frame {
+                return Ok(()); // the same place one frame up: it is there
+            }
+            if keep {
+                log.save(p, j, m, frame);
+            }
+            if d < frame {
+                copy_near(p, frame, j, d, m);
+                return Ok(());
+            }
+            if !keep {
+                return Err(Stop::Far);
+            }
+            logs.push(std::mem::take(log));
+            let r = copy_far(p, logs, tmp, todo, work, n, frame, j, d, m);
+            *log = logs.pop().unwrap();
+            r
+        };
+        let mut j = 0;
+        if self.rest.1 > 0 {
+            let (d, l) = self.rest;
+            j = l.min(frame);
+            copy(p, &mut log, 0, d, j)?;
+            self.rest.1 = l - j;
+            if self.rest.1 == 0 {
+                self.nb = near(p, frame, w, j % frame);
+            }
+        }
+        let mut nb = self.nb;
+        let mut last = self.last;
+        while j < frame {
+            let i = base + j;
+            s.codes.load();
+            let t = s.lane(0, nb.ctx(last));
+            if t < 3 {
+                let px = if t == 0 {
+                    last = 0;
+                    let (pr, c) = nb.pred::<1>(0, 0);
+                    let eg = s.lane(1, c);
+                    let g = (pr.wrapping_add(unzig(eg)) & 255) as i32;
+                    let (pr, c) = nb.pred::<0>(eg, 0);
+                    let er = s.lane(2, c);
+                    let r = (g + pr).wrapping_add(unzig(er)) & 255;
+                    let (pr, c) = nb.pred::<2>(eg, er);
+                    let eb = s.lane(3, c);
+                    let b = (g + pr).wrapping_add(unzig(eb)) & 255;
+                    if (eg | er | eb) > 255 {
+                        return Err("invalid residual".into());
+                    }
+                    Colour { key: (r | g << 8 | b << 16) as u32, g, r: r - g, b: b - g }
+                } else {
+                    last = 1;
+                    s.codes.turn();
+                    if i < if t == 1 { 1 } else { w } {
+                        return Err("invalid match".into());
+                    }
+                    if t == 1 { nb.l } else { nb.u }
+                };
+                if keep {
+                    log.save(p, j, 1, frame);
+                }
+                p[3 * j..3 * j + 3].copy_from_slice(&px.key.to_le_bytes()[..3]);
+                j += 1;
+                let above = (&*p).pixel(if j >= w { j - w } else { j + frame - w });
+                nb = Near { l: px, u: Colour::of(above), d: nb.u };
+            } else {
+                if t > 8 {
+                    return Err("invalid copy".into());
+                }
+                last = label(t);
+                s.codes.turn();
+                let l = s.get(48 + t).saturating_add(2);
+                let r = if t == 6 || t == 7 { s.get(43 + t) } else { 0 };
+                let d = match t {
+                    3 => 1,
+                    4 => w,
+                    5 => frame,
+                    6 if r.saturating_add(2) <= f => (r + 2) * frame,
+                    7 if r < 12 => h.recent[r],
+                    8 => {
+                        let y = s.get(57);
+                        let x = unzig(s.get(58));
+                        let d = (y as i64) * w as i64 + x as i64;
+                        if d <= 0 || d > i as i64 {
+                            return Err("bad distance".into());
+                        }
+                        d as usize
+                    }
+                    _ => return Err("history rank".into()),
+                };
+                if d == 0 || d > i || l > n - i || l > 65535 {
+                    return Err("invalid match".into());
+                }
+                h.update(t, d, r);
+                let m = l.min(frame - j);
+                copy(p, &mut log, j, d, m)?;
+                self.rest = (d, l - m);
+                j += m;
+                if l == m {
+                    nb = near(p, frame, w, j % frame);
+                }
+            }
+            if !s.codes.ok() || s.bits.overrun || s.k >= LIMIT + 4 {
+                return Err("damaged entropy stream".into());
+            }
+        }
+        drop(copy);
+        logs.push(log);
+        (self.nb, self.last) = (nb, last);
+        self.done += 1;
+        self.view = f;
+        if self.done == self.frames && !self.s.codes.at_end() {
+            return Err("damaged entropy stream".into());
+        }
+        Ok(())
+    }
+}
+/// The pixels left, above and above left of pixel `j` of the frame being decoded. Before `j`, `p` holds this
+/// frame; from `j` on the frame before it, or zeros in the first frame, as before the start of the block.
+#[inline(always)]
+fn near(p: &[u8], frame: usize, w: usize, j: usize) -> Near {
+    let at = |d: usize| Colour::of(p.pixel(if j >= d { j - d } else { j + frame - d }));
+    Near { l: at(1), u: at(w), d: at(w + 1) }
+}
+/// Pixels `j..j + m` of the frame in `p` from `d` pixels back, `d` below a frame. They end with the frame.
+#[inline(always)]
+fn copy_near(p: &mut [u8], frame: usize, mut j: usize, d: usize, mut m: usize) {
+    if j < d {
+        // From the frame before: its place is further on, and not written yet.
+        let (from, c) = (j + frame - d, m.min(d - j));
+        p.copy_within(3 * from..3 * (from + c), 3 * j);
+        j += c;
+        m -= c;
+    }
+    if m > 0 {
+        // From this frame. A copy longer than its distance repeats what it wrote.
+        let mut have = m.min(d);
+        p.copy_within(3 * (j - d)..3 * (j - d + have), 3 * j);
+        while have < m {
+            let c = have.min(m - have);
+            p.copy_within(3 * j..3 * (j + c), 3 * (j + have));
+            have += c;
+        }
+    }
+}
+/// The same from more than one frame back: those pixels are in `p` unless a later frame replaced them, and
+/// then in the log of the first frame that did. `logs` are those of the frames up to the one being decoded.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn copy_far(
+    p: &mut [u8],
+    logs: &[Log],
+    tmp: &mut Vec<u8>,
+    todo: &mut Vec<(usize, usize, usize, usize)>,
+    work: &mut usize,
+    limit: usize,
+    frame: usize,
+    j: usize,
+    d: usize,
+    m: usize,
+) -> Result<(), Stop> {
+    let f = logs.len() - 1;
+    let from = f * frame + j - d;
+    tmp.clear();
+    tmp.resize(3 * m, 0);
+    // (the first frame whose log to look in, pixels a..b of a frame, their place in `tmp`)
+    let (k, a) = (from / frame, from % frame);
+    let c = m.min(frame - a);
+    todo.push((k + 1, a, a + c, 0));
+    if c < m {
+        todo.push((k + 2, 0, m - c, c));
+    }
+    while let Some((mut k, a, b, o)) = todo.pop() {
+        loop {
+            *work += 1;
+            if *work > limit {
+                todo.clear();
+                return Err(Stop::Far);
+            }
+            if k > f {
+                tmp[3 * o..3 * (o + b - a)].copy_from_slice(&p[3 * a..3 * b]);
+                break;
+            }
+            let log = &logs[k];
+            let x = log.spans.partition_point(|s| (s[0] + s[1]) as usize <= a);
+            if x == log.spans.len() || log.spans[x][0] as usize >= b {
+                k += 1;
+                continue;
+            }
+            let [s, len, at] = log.spans[x].map(|v| v as usize);
+            let (lo, hi) = (a.max(s), b.min(s + len));
+            let (src, dst) = (at + 3 * (lo - s), 3 * (o + lo - a));
+            tmp[dst..dst + 3 * (hi - lo)].copy_from_slice(&log.px[src..src + 3 * (hi - lo)]);
+            if s > a {
+                todo.push((k + 1, a, s, o));
+            }
+            if hi < b {
+                todo.push((k, hi, b, o + hi - a));
+            }
+            break;
+        }
+    }
+    p[3 * j..3 * (j + m)].copy_from_slice(tmp);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -713,4 +1087,91 @@ fn check_each_kind_of_pixel() {
         group[i] ^= 1;
     }
     assert_eq!(decode(&bytes, true).unwrap().data, group);
+}
+
+/// Six 64x64 frames: A, A with a patch, B, A again (a copy from three frames up), B moved by a row and
+/// three pixels (a copy from further than one frame), and that once more.
+#[cfg(test)]
+fn test_frames() -> Vec<u8> {
+    let size = 64 * 64 * 3;
+    let noise = |seed: usize| -> Vec<u8> { (0..size).map(|i| ((i * 2654435761 + seed * 40503) >> 7) as u8).collect() };
+    let (a, b) = (noise(1), noise(2));
+    let mut a2 = a.clone();
+    a2[3000..3300].fill(9);
+    let mut moved = b.clone();
+    moved.rotate_right(3 * 67);
+    [a.clone(), a2, b, a, moved.clone(), moved].concat()
+}
+
+#[cfg(test)]
+#[test]
+fn single_frames_in_any_order() {
+    let group = test_frames();
+    let (bytes, _) = encode(&group, 64, 6 * 64, 64).unwrap();
+    let frame = |k: usize| &group[k * 64 * 64 * 3..(k + 1) * 64 * 64 * 3];
+    let mut s = Seeker::new(&bytes, true, true).unwrap();
+    for k in [3, 3, 0, 5, 1, 4, 2, 5, 0, 1, 2, 3, 4, 5, 4, 3, 2, 1, 0] {
+        assert!(s.frame(k).ok().unwrap() == frame(k), "frame {k}");
+    }
+    assert!(s.work > 0, "no copy from further up than one frame: the test frames no longer test it");
+    assert!(s.frame(6).is_err());
+    // Without logs: rising order only, and not past a copy from further up.
+    let mut s = Seeker::new(&bytes, true, false).unwrap();
+    assert!(s.frame(1).ok().unwrap() == frame(1));
+    assert!(matches!(s.frame(0), Err(Stop::Far)));
+    let mut s = Seeker::new(&bytes, true, false).unwrap();
+    assert!(matches!(s.frame(5), Err(Stop::Far)));
+    // The first frames of the block, decoded the old way.
+    for k in 1..=6 {
+        assert!(reconstruct::<false>(&bytes, &[][..], true, k).unwrap().data == group[..k * 64 * 64 * 3]);
+    }
+}
+
+/// A damaged block (checksum not looked at) gives the pixels the whole-block decoder gives, or an error
+/// where that gives one: never a panic, never other pixels.
+#[cfg(test)]
+#[test]
+fn damaged_blocks_read_like_the_whole_block() {
+    let group = test_frames();
+    let (bytes, _) = encode(&group, 64, 6 * 64, 64).unwrap();
+    let size = 64 * 64 * 3;
+    let mut x = 12345u64;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x as usize
+    };
+    let (mut same, mut refused) = (0, 0);
+    for _ in 0..3000 {
+        let mut bad = bytes.clone();
+        for _ in 0..1 + next() % 3 {
+            let at = next() % bad.len();
+            bad[at] ^= 1 << (next() % 8);
+        }
+        let whole = decode(&bad, false);
+        let Ok(mut s) = Seeker::new(&bad, false, true) else {
+            assert!(whole.is_err());
+            continue;
+        };
+        let mut far = false;
+        for k in [5, 2, 0, 4] {
+            match (s.frame(k), &whole) {
+                (Ok(px), Ok(img)) => {
+                    assert!(px == &img.data[k * size..(k + 1) * size]);
+                    same += 1;
+                }
+                (Err(Stop::Far), _) => far = true,
+                (Err(Stop::Bad(_)), w) => {
+                    assert!(w.is_err());
+                    refused += 1;
+                }
+                (Ok(_), Err(_)) => panic!("read a frame of a block that does not decode"),
+            }
+            if far || whole.is_err() {
+                break;
+            }
+        }
+    }
+    assert!(same > 100 && refused > 100, "{same} {refused}");
 }

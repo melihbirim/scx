@@ -6,3 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+
+[features]
+# Readers and writers kept only to measure them against each other (scx-seekbench). Not an API.
+seek-experiments = []
