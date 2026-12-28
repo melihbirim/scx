@@ -121,6 +121,7 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release
 ./target/release/scx towebp in.png out.webp -l 1 -t 4
 ```
 
+File format: [`SPEC.md`](SPEC.md), with sample files and a second, small decoder in `spec/`.
 Design: [`DESIGN.md`](DESIGN.md). Benchmark scripts: `bench.py`, `corpus2/tools`.
 
 Alpha. The API may change before 1.0. Stored files stay readable: every release reads what earlier

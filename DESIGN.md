@@ -1,5 +1,7 @@
 # DESIGN — SCX v0 (draft)
 
+How the format came to be, step by step. For the format as it is now, read [`SPEC.md`](SPEC.md).
+
 ## Core idea
 Screenshots are mostly repeated pieces (glyphs, borders, flat fills) drawn from a few hundred to a few thousand colours.
 **Map colours to small indices, then use LZ matching that knows the image is 2D, then a fast rANS entropy coder.**
