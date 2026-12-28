@@ -22,6 +22,7 @@ a call can't use the same object: raise or call sys.exit() there, and a with blo
 from __future__ import annotations
 
 import ctypes as C
+import enum
 import errno
 import functools
 import itertools
@@ -32,11 +33,11 @@ import struct
 import sys
 import threading
 from pathlib import Path
-from typing import Iterator, Optional, Union
+from typing import Iterator, NamedTuple, Optional, Union
 
 import numpy as np
 
-__all__ = ["encode", "decode", "info", "encode_webp", "encode_rgb_batch", "SequenceWriter", "SequenceReader", "StreamEncoder", "recover", "recover_archive", "ScxError"]
+__all__ = ["encode", "decode", "info", "encode_webp", "encode_rgb_batch", "SequenceWriter", "SequenceReader", "StreamEncoder", "PacketEncoder", "PacketDecoder", "PacketStatus", "PacketInfo", "packet_info", "recover", "recover_archive", "ScxError"]
 __version__ = "0.6.0"
 
 _OK, _ERR_ARG, _ERR_CORRUPT, _ERR_INTERNAL, _END = 0, 1, 2, 3, 4
@@ -77,6 +78,17 @@ def _load() -> C.CDLL:
         "scx_stream_encoder_free": (None, [C.c_void_p]),
         "scx_rgb_batch": (C.c_int, [cu8pp, C.c_uint32, C.c_uint32, C.c_uint32, C.c_uint32, C.POINTER(_Options), u8pp, szp]),
         "scx_seq_decoder_take_group": (C.c_int, [C.c_void_p, C.c_uint32, u8pp, szp]),
+        "scx_packet_info": (C.c_int, [u8p, C.c_size_t, C.POINTER(_PacketInfo)]),
+        "scx_packet_encoder_new": (C.c_int, [C.c_uint64, C.c_uint32, C.POINTER(_Options), C.POINTER(C.c_void_p)]),
+        "scx_packet_encoder_encode": (C.c_int, [C.c_void_p, u8p, C.c_uint32, C.c_uint32, C.c_uint32, C.c_size_t, C.c_int, cu8pp, szp, C.POINTER(C.c_int)]),
+        "scx_packet_encoder_free": (None, [C.c_void_p]),
+        "scx_packet_decoder_new": (C.c_int, [C.c_uint64, C.c_uint32, C.POINTER(C.c_void_p)]),
+        "scx_packet_decoder_pin": (None, [C.c_void_p, C.c_uint64]),
+        "scx_packet_decoder_push": (C.c_int, [C.c_void_p, u8p, C.c_size_t]),
+        "scx_packet_decoder_frame": (C.c_int, [C.c_void_p, cu8pp, szp, C.POINTER(_PacketInfo)]),
+        "scx_packet_decoder_needs_keyframe": (C.c_int, [C.c_void_p]),
+        "scx_packet_decoder_reset": (None, [C.c_void_p]),
+        "scx_packet_decoder_free": (None, [C.c_void_p]),
     }
     for fn, (res, args) in sig.items():
         f = getattr(lib, fn)
@@ -86,6 +98,11 @@ def _load() -> C.CDLL:
 
 class _Options(C.Structure):
     _fields_ = [("threads", C.c_uint32), ("level", C.c_uint32), ("photo", C.c_uint32)]
+
+
+class _PacketInfo(C.Structure):
+    _fields_ = [("stream_id", C.c_uint64), ("seq", C.c_uint64), ("ref_seq", C.c_uint64), ("width", C.c_uint32), ("height", C.c_uint32),
+                ("channels", C.c_uint32), ("key", C.c_uint32), ("payload_len", C.c_uint32)]
 
 
 _lib = _load()
@@ -636,6 +653,158 @@ class StreamEncoder:
         old, self._enc = self._enc, C.c_void_p()
         if old:
             _lib.scx_stream_encoder_free(old)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+# ---- stream packets (SCXP, STREAM_PROTOCOL.md) ----
+
+class PacketStatus(enum.IntEnum):
+    """What PacketDecoder.push did with a packet. Only OK gives a new frame."""
+    OK = 0                   # decoded and verified
+    NEED_KEYFRAME = 1        # a packet is missing, or no key frame yet: ask the sender for one
+    DUPLICATE = 2            # the last packet again; dropped
+    OUT_OF_ORDER = 3         # older than one already received; dropped
+    CORRUPT_PACKET = 4       # not a packet, truncated, or checksum mismatch; dropped
+    INVALID_REFERENCE = 5    # intact delta, but not for the frame the decoder holds: ask for a key frame
+    UNSUPPORTED_VERSION = 6  # dropped
+    WRONG_STREAM = 7         # from another stream; dropped
+    TOO_LARGE = 8            # frame over the decoder's max_pixels; dropped
+
+
+class PacketInfo(NamedTuple):
+    stream_id: int
+    seq: int
+    ref_seq: int
+    width: int
+    height: int
+    channels: int
+    key: bool
+    payload_len: int
+
+
+def _info(i: _PacketInfo) -> PacketInfo:
+    return PacketInfo(i.stream_id, i.seq, i.ref_seq, i.width, i.height, i.channels, bool(i.key), i.payload_len)
+
+
+def packet_info(packet) -> tuple[PacketStatus, Optional[PacketInfo]]:
+    """Check a packet without decoding it: (OK, its header) or (why not, None). For relays that
+    route by stream id."""
+    b, p = _buf(packet)
+    i = _PacketInfo()
+    st = PacketStatus(_lib.scx_packet_info(p, len(b), C.byref(i)))
+    return st, _info(i) if st == PacketStatus.OK else None
+
+
+class PacketEncoder:
+    """Live stream over a network that may drop, repeat, reorder or damage messages:
+    encode(frame) returns one packet (bytes: one message of your transport). stream_id names this
+    run of the encoder (default: random). A key frame comes every key_interval frames, when the
+    frame's shape changes, and when encode(frame, key=True) asks (a PacketDecoder returned
+    NEED_KEYFRAME or INVALID_REFERENCE)."""
+
+    def __init__(self, stream_id: Optional[int] = None, key_interval: int = 60, level: int = 5, threads: int = 1, photo: bool = True):
+        if key_interval < 1:
+            raise ValueError("key_interval must be >= 1")
+        self._lock, self._busy = threading.RLock(), False
+        self.stream_id = int.from_bytes(os.urandom(8), "little") if stream_id is None else stream_id
+        self._enc = C.c_void_p()
+        opt = _options(level, threads, photo)
+        _check(_lib.scx_packet_encoder_new(self.stream_id, key_interval, C.byref(opt), C.byref(self._enc)))
+        self.last_was_key = False
+
+    @_one_at_a_time
+    def encode(self, img, key: bool = False) -> bytes:
+        if not self._enc:
+            raise ValueError("encoder is closed")
+        a, w, h, ch, stride = _pixels(img)
+        p, n, k = C.POINTER(C.c_uint8)(), C.c_size_t(), C.c_int()
+        _check(_lib.scx_packet_encoder_encode(self._enc, _ptr(a), w, h, ch, stride, int(key), C.byref(p), C.byref(n), C.byref(k)))
+        self.last_was_key = bool(k.value)
+        return C.string_at(p, n.value)
+
+    @_one_at_a_time
+    def close(self) -> None:
+        old, self._enc = self._enc, C.c_void_p()
+        if old:
+            _lib.scx_packet_encoder_free(old)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class PacketDecoder:
+    """push(packet) returns a PacketStatus; after OK, frame() is the sender's exact frame. Frames
+    over max_pixels are refused. With stream_id, packets of other streams are refused
+    (WRONG_STREAM); without, the decoder follows the stream of the last key frame."""
+
+    def __init__(self, max_pixels: int = 1 << 26, threads: int = 1, stream_id: Optional[int] = None):
+        self._lock, self._busy = threading.RLock(), False
+        self._dec = C.c_void_p()
+        _check(_lib.scx_packet_decoder_new(max_pixels, max(1, threads), C.byref(self._dec)))
+        if stream_id is not None:
+            _lib.scx_packet_decoder_pin(self._dec, stream_id)
+
+    def _open(self):
+        if not self._dec:
+            raise ValueError("decoder is closed")
+        return self._dec
+
+    @_one_at_a_time
+    def push(self, packet) -> PacketStatus:
+        b, p = _buf(packet)
+        rc = _lib.scx_packet_decoder_push(self._open(), p, len(b))
+        if rc < 0:
+            _check(_ERR_INTERNAL)
+        return PacketStatus(rc)
+
+    @_one_at_a_time
+    def frame(self) -> Optional[np.ndarray]:
+        """The last verified frame as a new array (yours to change), or None before the first."""
+        p, n, i = C.POINTER(C.c_uint8)(), C.c_size_t(), _PacketInfo()
+        if _lib.scx_packet_decoder_frame(self._open(), C.byref(p), C.byref(n), C.byref(i)) != _OK:
+            return None
+        return _copy_out(p, n.value, i.width, i.height, i.channels)
+
+    @_one_at_a_time
+    def frame_info(self) -> Optional[PacketInfo]:
+        """Stream, sequence number and shape of frame() (ref_seq and payload_len are 0)."""
+        p, n, i = C.POINTER(C.c_uint8)(), C.c_size_t(), _PacketInfo()
+        return _info(i) if _lib.scx_packet_decoder_frame(self._open(), C.byref(p), C.byref(n), C.byref(i)) == _OK else None
+
+    @property
+    def needs_keyframe(self) -> bool:
+        return bool(_lib.scx_packet_decoder_needs_keyframe(self._open()))
+
+    @_one_at_a_time
+    def reset(self) -> None:
+        """Forget the stream position and the reference (after connecting to another source)."""
+        _lib.scx_packet_decoder_reset(self._open())
+
+    @_one_at_a_time
+    def close(self) -> None:
+        old, self._dec = self._dec, C.c_void_p()
+        if old:
+            _lib.scx_packet_decoder_free(old)
 
     def __enter__(self):
         return self

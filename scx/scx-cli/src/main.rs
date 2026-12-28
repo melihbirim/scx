@@ -116,7 +116,7 @@ fn arg_val(args: &[String], flag: &str, default: u32) -> u32 {
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
-        eprintln!("usage: scx enc IN.png OUT.scx [-l 0-9] [-t threads] [-d depth] [--nophoto] | scx dec IN.scx OUT.png | scx bench DIR [-r reps] [-l 0-9] [-t threads] | scx seq DIR [-k keyint | -g group] [-l 0-9] [-t threads] [-o OUT.scxq] | scx towebp IN.png OUT.webp [-l 0-4] [-t threads] | scx webp DIR [-l 0-4] [-r reps] [--threads N] [-o OUTDIR] | scx webpanim DIR [-l 0-4] [-t threads] [--ms frame-ms] [-o OUT.webp]");
+        eprintln!("usage: scx enc IN.png OUT.scx [-l 0-9] [-t threads] [-d depth] [--nophoto] | scx dec IN.scx OUT.png | scx bench DIR [-r reps] [-l 0-9] [-t threads] | scx seq DIR [-k keyint | -g group] [-l 0-9] [-t threads] [-o OUT.scxq] | scx stream RUN.scxq|DIR [-k keyint] [--hold N] [--delay frames] [-r reps] [-l 0-9] | scx towebp IN.png OUT.webp [-l 0-4] [-t threads] | scx webp DIR [-l 0-4] [-r reps] [--threads N] [-o OUTDIR] | scx webpanim DIR [-l 0-4] [-t threads] [--ms frame-ms] [-o OUT.webp]");
         process::exit(2);
     }
     let base = Options::level(arg_val(&args, "-l", 5));
@@ -135,6 +135,7 @@ fn main() {
             save_png(Path::new(to), &img.data, img.width, img.height, img.channels)
         })(),
         "bench" => bench(Path::new(&args[2]), arg_val(&args, "-r", 3), &opt),
+        "stream" => stream_bench(Path::new(&args[2]), &opt, &args),
         "seq" => seq_bench(Path::new(&args[2]), arg_val(&args, "-k", 60) as usize, arg_val(&args, "-g", 0) as usize, &opt, &args),
         "webp" => webp_bench(Path::new(&args[2]), arg_val(&args, "-r", 1), &args),
         "webpanim" => webp_anim(Path::new(&args[2]), &args),
@@ -163,6 +164,175 @@ fn main() {
 
 /// Code a directory of same-size PNG frames (in step order) as one sequence, in groups of `group`
 /// frames when that is not 0; verify every frame.
+/// `scx stream`: the SCXP packet protocol against the plain frames of `StreamEncoder`, on the frames
+/// of a stored run (or a folder of PNGs): size and CPU of both, then both over a lossy network.
+/// `--hold N` shows every source frame N times with a small block moving over it, as a screen
+/// captured N times between changes. `--delay F`: a key frame request reaches the sender F frames
+/// after the receiver made it.
+fn stream_bench(path: &Path, opt: &Options, args: &[String]) -> Result<(), String> {
+    use scx_core::packet::{parse, xxh64, PacketDecoder, PacketEncoder, Status, HEADER_LEN};
+    let key = arg_val(args, "-k", 60) as usize;
+    let (hold, delay, reps) = (arg_val(args, "--hold", 1).max(1) as usize, arg_val(args, "--delay", 1) as usize, arg_val(args, "-r", 3).max(1));
+    let mut src: Vec<Vec<u8>> = Vec::new();
+    let (w, h, ch);
+    if path.is_dir() {
+        let frames: Vec<_> = png_files(path)?.iter().map(|f| load_png(f)).collect::<Result<_, _>>()?;
+        (w, h, ch) = (frames[0].1, frames[0].2, frames[0].3);
+        if frames.iter().any(|f| (f.1, f.2, f.3) != (w, h, ch)) {
+            return Err("frames differ in size or channels".into());
+        }
+        src = frames.into_iter().map(|f| f.0).collect();
+    } else {
+        let data = fs::read(path).map_err(|e| e.to_string())?;
+        let mut dims = (0, 0, 0);
+        scx_core::seq::decode_sequence(&data, opt.threads.max(1), |_, img| {
+            dims = (img.width, img.height, img.channels);
+            src.push(img.data.clone());
+        })?;
+        (w, h, ch) = dims;
+    }
+    let n = src.len() * hold;
+    // capture k: source frame k / hold, with a 12x12 block that moves every capture when held
+    let capture = |k: usize, buf: &mut Vec<u8>| {
+        buf.clear();
+        buf.extend_from_slice(&src[k / hold]);
+        if hold > 1 && w > 12 && h > 12 {
+            let (x, y) = (k * 7 % (w - 12), k * 5 % (h - 12));
+            for row in y..y + 12 {
+                buf[(row * w + x) * ch..(row * w + x + 12) * ch].iter_mut().for_each(|b| *b = !*b);
+            }
+        }
+    };
+    let mut buf = Vec::new();
+    let sums: Vec<u64> = (0..n).map(|k| { capture(k, &mut buf); xxh64(&buf, 0) }).collect();
+    let raw = (w * h * ch * n) as f64;
+    println!("{}: {n} frames of {w}x{h}x{ch} ({} source frames, hold {hold}), key interval {key}, level depth {}, {} thread(s)", path.display(), src.len(), opt.depth, opt.threads.max(1));
+
+    // ---- size and CPU: plain frames against packets, in turn, best of `reps`
+    let (mut plain, mut packets): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
+    let mut best = [f64::INFINITY; 5]; // plain enc, plain dec, packet enc, packet dec, hash
+    for _ in 0..reps {
+        let mut t = [0.0; 5];
+        let mut se = scx_core::seq::StreamEncoder::new(w, h, ch, key, opt)?;
+        let mut pe = PacketEncoder::new(1, key, opt);
+        (plain, packets) = (Vec::new(), Vec::new());
+        for k in 0..n {
+            capture(k, &mut buf);
+            let c = Instant::now();
+            plain.push(se.encode(&buf, false)?.to_vec());
+            t[0] += c.elapsed().as_secs_f64();
+            let c = Instant::now();
+            packets.push(pe.encode(&buf, w, h, ch, false)?.to_vec());
+            t[2] += c.elapsed().as_secs_f64();
+            let c = Instant::now();
+            std::hint::black_box(xxh64(&buf, 0));
+            t[4] += c.elapsed().as_secs_f64();
+        }
+        let mut prev: Option<(scx_core::Image, scx_core::FrameCtx)> = None;
+        let mut pd = PacketDecoder::new(w * h, opt.threads);
+        for k in 0..n {
+            let c = Instant::now();
+            let r = prev.as_ref().filter(|_| scx_core::needs_reference(&plain[k]));
+            prev = Some(scx_core::decode_frame_ctx(&plain[k], r.map(|p| &p.0.data[..]), r.map(|p| &p.1), opt.threads.max(1))?);
+            t[1] += c.elapsed().as_secs_f64();
+            let c = Instant::now();
+            let st = pd.push(&packets[k]);
+            t[3] += c.elapsed().as_secs_f64();
+            if st != Status::Ok || xxh64(pd.frame().unwrap().pixels, 0) != sums[k] || xxh64(&prev.as_ref().unwrap().0.data, 0) != sums[k] {
+                return Err(format!("frame {k} did not round-trip"));
+            }
+        }
+        for (b, t) in best.iter_mut().zip(t) {
+            *b = b.min(t);
+        }
+    }
+    let size = |v: &[Vec<u8>]| v.iter().map(|p| p.len()).sum::<usize>() as f64;
+    let keys = packets.iter().filter(|p| parse(p).unwrap().0.key).count();
+    let key_bytes: usize = packets.iter().filter(|p| parse(p).unwrap().0.key).map(|p| p.len()).sum();
+    println!("            bytes      per frame   encode ms/frame   decode ms/frame");
+    println!("plain   {:10.0} {:12.0} {:15.3} {:17.3}", size(&plain), size(&plain) / n as f64, best[0] * 1e3 / n as f64, best[1] * 1e3 / n as f64);
+    println!("packets {:10.0} {:12.0} {:15.3} {:17.3}", size(&packets), size(&packets) / n as f64, best[2] * 1e3 / n as f64, best[3] * 1e3 / n as f64);
+    println!("overhead {:+9.0} {:+11.2}% {:+14.2}% {:+16.2}%   ({HEADER_LEN} bytes per packet; XXH64 of a frame {:.3} ms, {:.1} GB/s)",
+        size(&packets) - size(&plain), (size(&packets) / size(&plain) - 1.0) * 100.0, (best[2] / best[0] - 1.0) * 100.0, (best[3] / best[1] - 1.0) * 100.0, best[4] * 1e3 / n as f64, raw / best[4] / 1e9);
+    println!("key frames: {keys} of {n}, {:.1}% of the bytes; mean key {:.0} bytes, mean delta {:.0} bytes", key_bytes as f64 * 100.0 / size(&packets), key_bytes as f64 / keys as f64, (size(&packets) - key_bytes as f64) / (n - keys).max(1) as f64);
+
+    // ---- lossy network: the same lost packets for every method
+    println!("\nloss  method              shown   wrong  refused  key frames    bytes vs no loss  frames to recover (mean / max)");
+    for loss in [1u64, 5, 10, 20] {
+        let mut seed = 0x9E3779B97F4A7C15u64 ^ loss;
+        let lost: Vec<bool> = (0..n).map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % 100 < loss
+        }).collect();
+        // plain frames, decoded as they arrive (what a receiver without the protocol does)
+        let (mut shown, mut wrong, mut refused) = (0, 0, 0);
+        let mut prev: Option<(scx_core::Image, scx_core::FrameCtx)> = None;
+        for k in (0..n).filter(|&k| !lost[k]) {
+            let needs = scx_core::needs_reference(&plain[k]);
+            if needs && prev.is_none() {
+                refused += 1;
+                continue;
+            }
+            let r = prev.as_ref().filter(|_| needs);
+            match scx_core::decode_frame_ctx(&plain[k], r.map(|p| &p.0.data[..]), r.map(|p| &p.1), opt.threads.max(1)) {
+                Ok(x) => {
+                    shown += 1;
+                    wrong += (xxh64(&x.0.data, 0) != sums[k]) as usize;
+                    prev = Some(x);
+                }
+                Err(_) => {
+                    refused += 1;
+                    prev = None;
+                }
+            }
+        }
+        println!("{loss:3}%  plain frames      {shown:7} {wrong:7} {refused:8} {keys:11} {:>19} {:>12}", "-", "-");
+        for feedback in [false, true] {
+            let mut pe = PacketEncoder::new(1, key, opt);
+            let mut pd = PacketDecoder::new(w * h, opt.threads);
+            let (mut shown, mut wrong, mut refused, mut nkeys, mut bytes) = (0, 0, 0, 0, 0usize);
+            let (mut down_since, mut gaps, mut ask_at): (Option<usize>, Vec<usize>, Option<usize>) = (None, Vec::new(), None);
+            for k in 0..n {
+                capture(k, &mut buf);
+                let force = feedback && ask_at.is_some_and(|a| k >= a);
+                if force {
+                    ask_at = None;
+                }
+                let p = pe.encode(&buf, w, h, ch, force)?;
+                nkeys += parse(p).unwrap().0.key as usize;
+                bytes += p.len();
+                if lost[k] {
+                    down_since.get_or_insert(k); // the first frame the viewer misses
+                    continue;
+                }
+                if pd.push(p) == Status::Ok {
+                    shown += 1;
+                    wrong += (xxh64(pd.frame().unwrap().pixels, 0) != sums[k]) as usize;
+                    if let Some(d) = down_since.take() {
+                        gaps.push(k - d);
+                    }
+                } else {
+                    refused += 1;
+                    down_since.get_or_insert(k);
+                    if ask_at.is_none() {
+                        ask_at = Some(k + delay.max(1));
+                    }
+                }
+            }
+            let gaps: Vec<usize> = gaps.into_iter().filter(|&g| g > 0).collect();
+            let mean = gaps.iter().sum::<usize>() as f64 / gaps.len().max(1) as f64;
+            println!("{loss:3}%  {} {shown:7} {wrong:7} {refused:8} {nkeys:11} {:+18.1}% {mean:9.1} / {}",
+                if feedback { "packets, key asked" } else { "packets, interval " }, (bytes as f64 / size(&packets) - 1.0) * 100.0, gaps.iter().max().unwrap_or(&0));
+            if wrong > 0 {
+                return Err("the packet decoder gave a wrong frame".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn seq_bench(dir: &Path, key: usize, group: usize, opt: &Options, args: &[String]) -> Result<(), String> {
     let out = match args.iter().position(|a| a == "-o") {
         Some(i) => Some(args.get(i + 1).ok_or("-o needs a file name")?),
