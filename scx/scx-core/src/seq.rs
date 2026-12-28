@@ -13,13 +13,16 @@
 //!
 //! "SCXG" | u32 frame count N | u32 group | u32 frame height | ceil(N / group) x u32 block length |
 //! blocks (SCX7 images, each `group` frames high, the last one what is left)
+//!
+//! The same blocks can be written as an archive whose groups can be recovered one by one: format SCXA, see
+//! `archive`.
 
-use crate::{decode_frame_ctx, encode_checked, info, needs_reference, FrameCtx, Image, Options};
+use crate::{archive, decode_frame_ctx, encode_checked, info, needs_reference, FrameCtx, Image, Options};
 
 const SEQ_MAGIC: &[u8; 4] = b"SCXQ";
 const GROUP_MAGIC: &[u8; 4] = b"SCXG";
 /// Most pixels in a block of more than one frame (60 frames of 1080p are half of it).
-const MAX_BLOCK_PIXELS: usize = 1 << 28;
+pub(crate) const MAX_BLOCK_PIXELS: usize = 1 << 28;
 
 /// Frames of `w` x `h` that fit in one block (an SCX7 image has at most 65535 rows).
 fn max_group(w: usize, h: usize) -> usize {
@@ -166,12 +169,27 @@ impl SeqEncoder {
         self.n == 0
     }
 
-    /// The SCXQ file (group mode: SCXG).
-    pub fn finish(mut self) -> Vec<u8> {
+    /// Code what is left of a group.
+    fn flush_rest(&mut self) {
         self.pending.truncate(self.n % self.group.max(1) * self.s.w * self.s.h * self.s.ch);
         if !self.pending.is_empty() {
             self.flush();
         }
+    }
+
+    /// Group mode only: the same groups as in `finish`, as an archive (SCXA). When a part of the file is damaged,
+    /// `archive::recover` saves the groups that are not.
+    pub fn finish_archive(mut self) -> Result<Vec<u8>, String> {
+        if self.group == 0 {
+            return Err("an archive needs group mode".into());
+        }
+        self.flush_rest();
+        archive::write(&self.coded, self.n, self.group, (self.s.w, self.s.h, self.s.ch))
+    }
+
+    /// The SCXQ file (group mode: SCXG).
+    pub fn finish(mut self) -> Vec<u8> {
+        self.flush_rest();
         let mut out = Vec::with_capacity(16 + 4 * self.coded.len() + self.coded.iter().map(|c| c.len()).sum::<usize>());
         out.extend_from_slice(if self.group > 0 { GROUP_MAGIC } else { SEQ_MAGIC });
         out.extend_from_slice(&(self.n as u32).to_le_bytes());
@@ -200,15 +218,35 @@ pub fn encode_sequence(frames: &[&[u8]], w: usize, h: usize, channels: usize, ke
 
 /// A file's index.
 struct Index {
-    /// byte range of every coded frame (SCXQ) or block (SCXG)
+    /// byte range of every coded frame (SCXQ) or block
     ranges: Vec<(usize, usize)>,
     frames: usize,
-    /// frames per block and frame height; 0 = SCXQ
-    group: usize,
+    /// frame height; 0 = SCXQ
     h: usize,
+    /// first frame and number of frames of every block; empty for SCXQ
+    spans: Vec<(usize, usize)>,
+    /// SCXA: the size of every frame
+    dims: Option<(usize, usize, usize)>,
+}
+
+impl Index {
+    fn grouped(&self) -> bool {
+        self.h > 0
+    }
+
+    /// The block that has frame `k`, or, when it is in none, the number of blocks before it.
+    fn block(&self, k: usize) -> Result<usize, usize> {
+        let g = self.spans.partition_point(|s| s.0 <= k);
+        if g > 0 && k - self.spans[g - 1].0 < self.spans[g - 1].1 { Ok(g - 1) } else { Err(g) }
+    }
 }
 
 fn read_index(data: &[u8]) -> Result<Index, String> {
+    if data.starts_with(archive::MAGIC) {
+        let c = archive::open(data)?;
+        let (ranges, spans) = c.blocks.into_iter().unzip();
+        return Ok(Index { ranges, frames: c.total, h: c.dims.1, spans, dims: Some(c.dims) });
+    }
     let grouped = data.len() >= 16 && &data[..4] == GROUP_MAGIC;
     if !grouped && (data.len() < 12 || &data[..4] != SEQ_MAGIC) {
         return Err("not an SCXQ sequence".into());
@@ -234,14 +272,15 @@ fn read_index(data: &[u8]) -> Result<Index, String> {
     if pos != data.len() {
         return Err("trailing bytes after sequence".into());
     }
-    Ok(Index { ranges, frames, group, h })
+    let spans = if grouped { (0..n).map(|k| (k * group, group.min(frames - k * group))).collect() } else { Vec::new() };
+    Ok(Index { ranges, frames, h, spans, dims: None })
 }
 
 /// The coded frames of a sequence, in order (check each with `crate::info` before decoding
 /// untrusted input). Not for group mode, whose frames are not coded one by one: use `SeqDecoder`.
 pub fn frames(data: &[u8]) -> Result<Vec<&[u8]>, String> {
     let ix = read_index(data)?;
-    if ix.group > 0 {
+    if ix.grouped() {
         return Err("a grouped sequence has no single coded frames".into());
     }
     Ok(ix.ranges.into_iter().map(|(a, b)| &data[a..b]).collect())
@@ -272,11 +311,11 @@ impl<'a> SeqDecoder<'a> {
     /// size and channels (check `dims` before decoding untrusted input).
     pub fn new(data: &'a [u8], threads: usize) -> Result<SeqDecoder<'a>, String> {
         let ix = read_index(data)?;
-        let mut dims = (0, 0, 0);
+        let mut dims = ix.dims.unwrap_or((0, 0, 0));
         for (k, &(a, b)) in ix.ranges.iter().enumerate() {
             let mut d = info(&data[a..b])?;
-            if ix.group > 0 {
-                let m = ix.group.min(ix.frames - k * ix.group);
+            if ix.grouped() {
+                let m = ix.spans[k].1;
                 if ix.h.checked_mul(m) != Some(d.1) || needs_reference(&data[a..b]) {
                     return Err("block does not match the sequence header".into());
                 }
@@ -285,7 +324,7 @@ impl<'a> SeqDecoder<'a> {
                 }
                 d.1 = ix.h;
             }
-            if k == 0 {
+            if k == 0 && ix.dims.is_none() {
                 dims = d;
             } else if d != dims {
                 return Err("frame size changed inside a sequence".into());
@@ -309,7 +348,8 @@ impl<'a> SeqDecoder<'a> {
 
     // Keep the group alive for the lifetime of the returned slice.
     fn group_bytes(&mut self, index: usize) -> Result<&[u8], String> {
-        let (g, k) = (index / self.ix.group, index % self.ix.group);
+        let g = self.ix.block(index).map_err(|_| format!("frame {index} is missing: this archive was recovered without it"))?;
+        let k = index - self.ix.spans[g].0;
         if self.block.as_ref().map(|b| b.0) != Some(g) {
             self.block = None; // before decoding the next one: never two groups in memory
             let (a, b) = self.ix.ranges[g];
@@ -329,12 +369,30 @@ impl<'a> SeqDecoder<'a> {
     /// Transfer an aligned group to the caller. Subsequent indexed reads
     /// decode afresh, so caller mutations never enter the reader cache.
     pub fn take_group(&mut self, k: usize) -> Result<Vec<u8>, String> {
-        if self.ix.group == 0 || k >= self.len() || k % self.ix.group != 0 {
+        let Some(&(_, n)) = self.ix.block(k).ok().map(|g| &self.ix.spans[g]).filter(|s| s.0 == k) else {
             return Err("expected a group boundary".into());
-        }
+        };
         self.group_bytes(k)?;
-        self.pos = self.len().min(k + self.ix.group);
+        self.pos = k + n;
         Ok(self.block.take().unwrap().1)
+    }
+
+    /// The frames that are read together with frame `k`: the first, how many, and true. In a recovered archive,
+    /// for a frame that is missing: the gap it is in, and false. None after the last frame.
+    pub fn span(&self, k: usize) -> Option<(usize, usize, bool)> {
+        if k >= self.ix.frames {
+            return None;
+        }
+        if !self.ix.grouped() {
+            return Some((k, 1, true));
+        }
+        Some(match self.ix.block(k) {
+            Ok(g) => (self.ix.spans[g].0, self.ix.spans[g].1, true),
+            Err(g) => {
+                let from = if g > 0 { self.ix.spans[g - 1].0 + self.ix.spans[g - 1].1 } else { 0 };
+                (from, self.ix.spans.get(g).map_or(self.ix.frames, |s| s.0) - from, false)
+            }
+        })
     }
 
     /// Borrow a packed frame without copying it out of a decoded group.
@@ -345,7 +403,7 @@ impl<'a> SeqDecoder<'a> {
         if k >= self.ix.frames {
             return if index.is_some() { Err("frame index out of range".into()) } else { Ok(None) };
         }
-        if self.ix.group == 0 {
+        if !self.ix.grouped() {
             return match index {
                 Some(_) => Ok(Some(&self.frame(k)?.data)),
                 None => Ok(self.next()?.map(|img| img.data.as_slice())),
@@ -356,7 +414,7 @@ impl<'a> SeqDecoder<'a> {
     }
 
     fn step(&mut self) -> Result<(), String> {
-        if self.ix.group > 0 {
+        if self.ix.grouped() {
             let (w, h, ch) = self.dims;
             let mut data = self.cur.take().map_or(Vec::new(), |c| c.data);
             let px = self.group_bytes(self.pos)?;
@@ -394,14 +452,14 @@ impl<'a> SeqDecoder<'a> {
             return Err("frame index out of range".into());
         }
         let mut s = k;
-        while self.ix.group == 0 && needs_reference(&self.data[self.ix.ranges[s].0..self.ix.ranges[s].1]) {
+        while !self.ix.grouped() && needs_reference(&self.data[self.ix.ranges[s].0..self.ix.ranges[s].1]) {
             if s == 0 {
                 return Err("first frame needs a reference".into());
             }
             s -= 1;
         }
         // continue from the current frame when it lies in the same chain at or before k
-        if self.ix.group > 0 {
+        if self.ix.grouped() {
             self.pos = k; // step keeps the group when k is in it
         } else if !(self.cur.is_some() && self.pos > s && self.pos <= k + 1) {
             self.reset();

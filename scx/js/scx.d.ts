@@ -58,10 +58,13 @@ export class ScxPacketEncoder {
 /** Split an SCXQ sequence file into its coded frames. Throws on a file written in group mode. */
 export function scxqFrames(bytes: Uint8Array | ArrayBuffer): Uint8Array[];
 
-/** A sequence file of either kind. The decoder must not be used for anything else meanwhile. */
+/** A sequence file of any kind. The decoder must not be used for anything else meanwhile. */
 export class ScxSequence {
   constructor(decoder: ScxDecoder, bytes: Uint8Array | ArrayBuffer);
   readonly length: number;
+  /** Gaps in an archive that `scx recover` made: [first frame, number of frames] of each. They count in `length`,
+   *  and frame() throws for them. */
+  readonly missing: [number, number][];
   /** Frame k, in any order; in order is cheapest. `rgba` is a view valid until the next call. */
   frame(k: number): DecodeResult;
 }

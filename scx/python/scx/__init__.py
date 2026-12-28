@@ -26,6 +26,7 @@ import enum
 import errno
 import functools
 import itertools
+import json
 import os
 import shutil
 import struct
@@ -36,8 +37,8 @@ from typing import Iterator, NamedTuple, Optional, Union
 
 import numpy as np
 
-__all__ = ["encode", "decode", "info", "encode_webp", "encode_rgb_batch", "SequenceWriter", "SequenceReader", "StreamEncoder", "PacketEncoder", "PacketDecoder", "PacketStatus", "PacketInfo", "packet_info", "recover", "ScxError"]
-__version__ = "0.5.1"
+__all__ = ["encode", "decode", "info", "encode_webp", "encode_rgb_batch", "SequenceWriter", "SequenceReader", "StreamEncoder", "PacketEncoder", "PacketDecoder", "PacketStatus", "PacketInfo", "packet_info", "recover", "recover_archive", "ScxError"]
+__version__ = "0.6.0"
 
 _OK, _ERR_ARG, _ERR_CORRUPT, _ERR_INTERNAL, _END = 0, 1, 2, 3, 4
 
@@ -64,11 +65,14 @@ def _load() -> C.CDLL:
         "scx_seq_encoder_new_grouped": (C.c_int, [C.c_uint32, C.c_uint32, C.c_uint32, C.c_uint32, C.POINTER(_Options), C.POINTER(C.c_void_p)]),
         "scx_seq_encoder_add": (C.c_int, [C.c_void_p, u8p, C.c_size_t]),
         "scx_seq_encoder_finish": (C.c_int, [C.c_void_p, u8pp, szp]),
+        "scx_seq_encoder_finish_archive": (C.c_int, [C.c_void_p, u8pp, szp]),
         "scx_seq_encoder_free": (None, [C.c_void_p]),
         "scx_seq_decoder_new": (C.c_int, [u8p, C.c_size_t, C.c_uint32, C.POINTER(C.c_void_p), u32p, u32p, u32p, u32p]),
         "scx_seq_decoder_next": (C.c_int, [C.c_void_p, cu8pp, szp]),
         "scx_seq_decoder_frame": (C.c_int, [C.c_void_p, C.c_uint32, cu8pp, szp]),
+        "scx_seq_decoder_span": (C.c_int, [C.c_void_p, C.c_uint32, u32p, u32p, C.POINTER(C.c_int)]),
         "scx_seq_decoder_free": (None, [C.c_void_p]),
+        "scx_recover": (C.c_int, [u8p, C.c_size_t, C.c_uint32, C.c_size_t, u8pp, szp, u8pp, szp]),
         "scx_stream_encoder_new": (C.c_int, [C.c_uint32, C.c_uint32, C.c_uint32, C.c_uint32, C.POINTER(_Options), C.POINTER(C.c_void_p)]),
         "scx_stream_encoder_encode": (C.c_int, [C.c_void_p, u8p, C.c_size_t, C.c_int, cu8pp, szp, C.POINTER(C.c_int)]),
         "scx_stream_encoder_free": (None, [C.c_void_p]),
@@ -287,6 +291,50 @@ def recover(part: Union[str, os.PathLike], path: Union[str, os.PathLike]) -> int
     return n
 
 
+def _recover(data, threads: int = 1, max_pixels: Optional[int] = 1 << 28) -> tuple[dict, bytes]:
+    """(report, new archive); the archive is b"" when nothing could be saved."""
+    b, p = _buf(data)
+    report, n, new, m = C.POINTER(C.c_uint8)(), C.c_size_t(), C.POINTER(C.c_uint8)(), C.c_size_t()
+    limit = C.c_size_t(-1).value if max_pixels is None else max(1, max_pixels)
+    _check(_lib.scx_recover(p, len(b), max(1, threads), limit, C.byref(report), C.byref(n), C.byref(new), C.byref(m)))
+    new = _take(new, m.value) if new else b""
+    r = json.loads(_take(report, n.value))
+    if r["archive"] is None and b[:4] in (_PART, b"SCXQ", b"SCXG", b"SCX7"):
+        raise ScxError("a .part file: scx.recover(part, path) makes a sequence of it" if b[:4] == _PART else
+                       "not written with recoverable=True: nothing in this file says which frames a damaged part had")
+    return r, new
+
+
+def _write_new(path, data: bytes) -> None:
+    """Never over a file that is there."""
+    with open(path, "xb") as f:
+        try:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            f.close()
+            os.unlink(path)
+            raise
+
+
+def recover_archive(source: Union[bytes, bytearray, memoryview, str, os.PathLike], path: Union[str, os.PathLike, None] = None, threads: int = 1, max_pixels: Optional[int] = 1 << 28) -> dict:
+    """Save the intact groups of an archive (SequenceWriter with recoverable=True) that is damaged, cut short or was
+    not written to its end. Returns a report (what json.loads gives; see README): recovered_frames,
+    recovery_percent, missing_frames, recovered_groups, damage, ...
+
+    With a path, the intact groups go to a new archive there. Frames keep their numbers: a missing frame is
+    listed in SequenceReader.missing, and reading it is an error. The source is only read, and an existing file is never
+    replaced. Groups over max_pixels are not decoded and count as missing (None = no limit)."""
+    data = Path(source).read_bytes() if isinstance(source, (str, os.PathLike)) else source
+    report, new = _recover(data, threads, max_pixels)
+    if path is not None:
+        if not new:
+            raise ScxError("no group could be recovered")
+        _write_new(path, new)
+    return report
+
+
 class SequenceWriter:
     """Screenshots of one size, each coded against the previous one, with a key frame every
     key_interval frames (bounds random-access cost). Frames are coded as they are added, and each is
@@ -303,10 +351,14 @@ class SequenceWriter:
     path, the .part file is coded at level 0 and the groups are coded from it in finish(). Groups of
     RGB desktops come out the same at levels 1 to 9, and use one thread.
 
+    recoverable=True (with group) writes an archive: when a part of the file is damaged later, recover_archive()
+    saves every group outside that part. A damaged group is lost whole, so a run of fewer than N frames needs a
+    smaller group to gain from it. Versions up to 0.5.1 cannot read these files.
+
     finish() returns the file's bytes (and writes it to path, if given). As a context manager it
     finishes on exit, also when the block raised: a failed run is the one to keep. close() discards."""
 
-    def __init__(self, path: Union[str, os.PathLike, None] = None, key_interval: int = 60, level: int = 5, threads: int = 1, photo: bool = True, group: int = 0):
+    def __init__(self, path: Union[str, os.PathLike, None] = None, key_interval: int = 60, level: int = 5, threads: int = 1, photo: bool = True, group: int = 0, recoverable: bool = False):
         self._lock, self._busy = threading.RLock(), False
         self._enc = C.c_void_p()
         self._part = None  # with a path: the open .part file, the encoder of its frames and where each ends
@@ -319,7 +371,9 @@ class SequenceWriter:
             raise ValueError("key_interval must be >= 1")
         if group < 0:
             raise ValueError("group must be >= 0")
-        self.path, self.key_interval, self.group = path, min(key_interval, 2**32 - 1), group
+        if recoverable and not group:
+            raise ValueError("recoverable=True needs group=N")
+        self.path, self.key_interval, self.group, self.recoverable = path, min(key_interval, 2**32 - 1), group, recoverable
         self._opt = _options(level, threads, photo)
         self._args = {"level": level, "threads": threads, "photo": photo}
         self.shape: Optional[tuple] = None
@@ -381,7 +435,7 @@ class SequenceWriter:
             self._done = True
             out, n = C.POINTER(C.c_uint8)(), C.c_size_t()
             enc, self._enc = self._enc, C.c_void_p()
-            _check(_lib.scx_seq_encoder_finish(enc, C.byref(out), C.byref(n)))
+            _check((_lib.scx_seq_encoder_finish_archive if self.recoverable else _lib.scx_seq_encoder_finish)(enc, C.byref(out), C.byref(n)))
             return _take(out, n.value)
         self._keep = True
         self._part.seek(0)
@@ -391,7 +445,7 @@ class SequenceWriter:
         data = _sequence(coded, self.key_interval)
         del coded
         if self.group:
-            with SequenceReader(data, max_pixels=None) as r, SequenceWriter(group=self.group, **self._args) as g:
+            with SequenceReader(data, max_pixels=None) as r, SequenceWriter(group=self.group, recoverable=self.recoverable, **self._args) as g:
                 for frame in r:
                     g.add(frame)
                 data = g.finish()
@@ -458,10 +512,12 @@ def encode_rgb_batch(frames, *, group=60, level=5, threads=1, photo=True) -> byt
 
 
 class SequenceReader:
-    """Frames of an SCXQ sequence (bytes or a file path). r[k] decodes frame k (from the nearest
+    """Frames of a sequence (bytes or a file path). r[k] decodes frame k (from the nearest
     key frame, or on from the last frame read when that is closer); iterating decodes in order.
     A file written with group=N decodes a whole group at once and keeps it. Frames are returned as
-    new arrays. max_pixels limits what is decoded at once: a frame, or a group."""
+    new arrays. max_pixels limits what is decoded at once: a frame, or a group.
+    missing lists the frames that an archive made by recover_archive() lacks, as ranges. They count in len(r), and
+    reading one raises ScxError."""
 
     def __init__(self, source: Union[bytes, bytearray, memoryview, str, os.PathLike], threads: int = 1, max_pixels: Optional[int] = 1 << 28):
         self._lock, self._busy = threading.RLock(), False  # a decoder is for one thread at a time
@@ -473,7 +529,11 @@ class SequenceReader:
         n, w, h, c = C.c_uint32(), C.c_uint32(), C.c_uint32(), C.c_uint32()
         _check(_lib.scx_seq_decoder_new(p, len(self._data), max(1, threads), C.byref(self._dec), C.byref(n), C.byref(w), C.byref(h), C.byref(c)))
         self._n, self._dims = n.value, (w.value, h.value, c.value)
-        at_once = min(self._n, int.from_bytes(self._data[8:12], "little")) if bytes(self._data[:4]) == b"SCXG" else 1
+        self._groups: Optional[list] = None  # (first frame, frames, present) of every group and every gap
+        if self._data[:4] in (b"SCXG", b"SCXA"):
+            self._groups = list(self._spans())
+        self.missing = [range(k, k + m) for k, m, present in self._groups or () if not present]
+        at_once = max((m for _, m, present in self._groups or () if present), default=1)
         if max_pixels is not None and self._n and w.value * h.value * at_once > max_pixels:
             self.close()
             raise ScxError(f"{at_once} x {w.value}x{h.value} pixels at once are over max_pixels")
@@ -486,6 +546,13 @@ class SequenceReader:
 
     def __len__(self) -> int:
         return self._n
+
+    def _spans(self) -> Iterator[tuple[int, int, bool]]:
+        k, first, frames, present = 0, C.c_uint32(), C.c_uint32(), C.c_int()
+        while k < self._n:
+            _check(_lib.scx_seq_decoder_span(self._dec, k, C.byref(first), C.byref(frames), C.byref(present)))
+            yield first.value, frames.value, bool(present.value)
+            k = first.value + frames.value
 
     def _get(self, rc: int, p, n) -> np.ndarray:
         _check(rc)
@@ -521,12 +588,11 @@ class SequenceReader:
     def iter_grouped(self) -> Iterator[np.ndarray]:
         """Iterate without a second pixel copy. Keeping one frame retains
         its group. Use ordinary iteration for sparse retention."""
-        if bytes(self._data[:4]) != b"SCXG" or not self._n:
+        if self._groups is None:
             yield from self
             return
-        size = int.from_bytes(self._data[8:12], "little")
-        for k in range(0, self._n, size):
-            yield from self._take_group(k, min(size, self._n - k))
+        for k, count, present in self._groups:
+            yield from self._take_group(k, count) if present else [self[k]]  # a missing frame: raises
 
     def __iter__(self) -> Iterator[np.ndarray]:
         # r[k] after r[k - 1] continues from it, so this decodes each frame once, and a lookup of

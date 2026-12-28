@@ -390,6 +390,28 @@ pub unsafe extern "C" fn scx_seq_encoder_finish(enc: *mut ScxSeqEncoder, out: *m
     })
 }
 
+/// As scx_seq_encoder_finish, for a group-mode encoder: the file is an archive (SCXA) whose intact groups
+/// scx_recover can save when a part of it is damaged. SCX_ERR_ARG when not in group mode.
+///
+/// # Safety
+/// As scx_seq_encoder_finish.
+#[no_mangle]
+pub unsafe extern "C" fn scx_seq_encoder_finish_archive(enc: *mut ScxSeqEncoder, out: *mut *mut u8, out_len: *mut usize) -> i32 {
+    if enc.is_null() {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    let e = Box::from_raw(enc);
+    if out.is_null() || out_len.is_null() {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    guard(SCX_ERR_ARG, || {
+        give(e.enc.finish_archive()?, out, out_len);
+        Ok(SCX_OK)
+    })
+}
+
 /// Free an encoder without writing the file. NULL is ignored.
 ///
 /// # Safety
@@ -487,6 +509,26 @@ pub unsafe extern "C" fn scx_seq_decoder_frame(dec: *mut ScxSeqDecoder, k: u32, 
     })
 }
 
+/// The frames that are decoded together with frame k: *first, *frames, and *present = 1. In an archive that was
+/// recovered without frame k: the gap it is in, and *present = 0. SCX_END when k is after the last frame.
+///
+/// # Safety
+/// `dec` from scx_seq_decoder_new; output pointers valid.
+#[no_mangle]
+pub unsafe extern "C" fn scx_seq_decoder_span(dec: *const ScxSeqDecoder, k: u32, first: *mut u32, frames: *mut u32, present: *mut i32) -> i32 {
+    if dec.is_null() || first.is_null() || frames.is_null() || present.is_null() {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    match (*dec).dec.span(k as usize) {
+        Some((a, n, there)) => {
+            (*first, *frames, *present) = (a as u32, n as u32, there as i32);
+            SCX_OK
+        }
+        None => SCX_END,
+    }
+}
+
 /// Transfer a group starting at frame k. Release the result with scx_free.
 ///
 /// # Safety
@@ -517,6 +559,42 @@ pub unsafe extern "C" fn scx_seq_decoder_free(dec: *mut ScxSeqDecoder) {
     if !dec.is_null() {
         drop(Box::from_raw(dec));
     }
+}
+
+// ---------------------------------------------------------------- recovery
+
+/// Find the intact groups of a damaged archive (see scx.h).
+///
+/// # Safety
+/// `data` must point to `len` readable bytes; `report` and `report_len` valid; `archive` and `archive_len` valid or
+/// both NULL.
+#[no_mangle]
+pub unsafe extern "C" fn scx_recover(
+    data: *const u8,
+    len: usize,
+    threads: u32,
+    max_pixels: usize,
+    report: *mut *mut u8,
+    report_len: *mut usize,
+    archive: *mut *mut u8,
+    archive_len: *mut usize,
+) -> i32 {
+    if data.is_null() || report.is_null() || report_len.is_null() || archive.is_null() != archive_len.is_null() {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    let src = std::slice::from_raw_parts(data, len);
+    guard(SCX_ERR_INTERNAL, || {
+        let r = scx_core::archive::recover(src, if max_pixels == 0 { 1 << 28 } else { max_pixels }, threads.max(1) as usize);
+        if !archive.is_null() {
+            (*archive, *archive_len) = (std::ptr::null_mut(), 0);
+            if let Ok(a) = r.rebuild(src) {
+                give(a, archive, archive_len);
+            }
+        }
+        give(r.to_json().into_bytes(), report, report_len);
+        Ok(SCX_OK)
+    })
 }
 
 // ---------------------------------------------------------------- live streams

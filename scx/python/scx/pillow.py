@@ -119,7 +119,7 @@ def _accept_scx(prefix: bytes) -> bool:
 
 
 def _accept_scxq(prefix: bytes) -> bool:
-    return prefix[:4] in (b"SCXQ", b"SCXG")
+    return prefix[:4] in (b"SCXQ", b"SCXG", b"SCXA")
 
 
 def _pixels(im: Image.Image) -> np.ndarray:

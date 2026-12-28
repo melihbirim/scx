@@ -5,11 +5,15 @@
 
 A run is a folder that holds PNG files, at any depth (links to folders are not followed). Frames are
 in step order: step_10 comes after step_2. Up to 60 frames are coded together (SequenceWriter's
-group mode). When the screen size changes inside a run, each size gets its own file (a.scxq,
+group mode; -g changes it). When the screen size changes inside a run, each size gets its own file (a.scxq,
 a.part2.scxq, ...).
 
 The .json lists every PNG in step order: {"images": [{"name": "step_1.png", "file": "a.scxq",
 "frame": 0}, ...]}.
+
+With --recoverable, `scx recover` can save the intact groups of a file that gets damaged later. A damaged
+group is lost whole, and a run of up to 60 frames is one group: a smaller -g loses less, and makes larger
+files. Versions up to 0.5.1 cannot read these files.
 
 Every written file is read back and each frame compared with its PNG's pixels before the file gets
 its name. A run that is already packed is compared the same way. PNGs are never changed or deleted.
@@ -75,7 +79,7 @@ def _load_all(files: list[Path], pool: ThreadPoolExecutor, n: int) -> Iterator[n
         yield from pool.map(_load, files[i:i + n])
 
 
-def _is_packed(files: list[Path], out: Path, meta: Path, threads: int) -> bool:
+def _is_packed(files: list[Path], out: Path, meta: Path, threads: int, recoverable: bool = False) -> bool:
     """False: nothing there. True: out holds these files, pixel for pixel. Anything else there is an error."""
     if not out.exists() and not meta.exists():
         return False
@@ -87,7 +91,11 @@ def _is_packed(files: list[Path], out: Path, meta: Path, threads: int) -> bool:
         with ThreadPoolExecutor(threads) as pool:
             for m, a in zip(images, _load_all(files, pool, threads)):
                 if m["file"] not in readers:
-                    readers[m["file"]] = SequenceReader(out.with_name(m["file"]), threads=threads, max_pixels=None)
+                    path = out.with_name(m["file"])
+                    with open(path, "rb") as f:
+                        if recoverable and f.read(4) != b"SCXA":
+                            raise ScxError(f"{path.name} was packed without --recoverable")
+                    readers[m["file"]] = SequenceReader(path, threads=threads, max_pixels=None)
                 if not np.array_equal(readers[m["file"]][m["frame"]], a):
                     raise ScxError(f"{m['name']} has other pixels")
         return True
@@ -140,11 +148,11 @@ def _publish(paths: list[Path], stale: list[Path], tmp) -> None:
         old(p).unlink()
 
 
-def pack_run(files: list[Path], out: Path, threads: int = 1, force: bool = False) -> Optional[list[Path]]:
+def pack_run(files: list[Path], out: Path, threads: int = 1, force: bool = False, group: int = GROUP, recoverable: bool = False) -> Optional[list[Path]]:
     """Pack PNGs, in the order given, into out. Returns the files written, or None if out already
     holds them. Raises ScxError and leaves nothing behind when a PNG cannot be kept exactly."""
     meta = out.with_name(out.name + ".json")
-    if not force and _is_packed(files, out, meta, threads):
+    if not force and _is_packed(files, out, meta, threads, recoverable):
         return None
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = lambda p: p.with_name(f".{p.name}.tmp")
@@ -155,7 +163,7 @@ def pack_run(files: list[Path], out: Path, threads: int = 1, force: bool = False
             for f, a in zip(files, _load_all(files, pool, threads)):
                 if a.shape not in parts:
                     path = out if not parts else out.with_name(f"{out.name[:-5]}.part{len(parts) + 1}.scxq")
-                    parts[a.shape] = SequenceWriter(group=GROUP, threads=threads), path, []
+                    parts[a.shape] = SequenceWriter(group=group, threads=threads, recoverable=recoverable), path, []
                 writer, path, digests = parts[a.shape]
                 writer.add(a)
                 index.append({"name": f.name, "file": path.name, "frame": len(digests)})
@@ -189,13 +197,22 @@ def pack_run(files: list[Path], out: Path, threads: int = 1, force: bool = False
 
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="scx")
-    p = ap.add_subparsers(dest="cmd", required=True).add_parser(
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    from . import recovery
+    recovery.add_command(sub)
+    p = sub.add_parser(
         "pack", help="folders of PNG screenshots -> one .scxq file per run", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("dir", type=Path, help="folder of runs, or one run")
     p.add_argument("-o", metavar="OUT", type=Path, help="write under this folder (default: next to each run's folder)")
     p.add_argument("-f", action="store_true", help="replace files that are already there")
     p.add_argument("-t", metavar="N", type=int, default=min(8, os.cpu_count() or 1), help="threads (default: %(default)s)")
+    p.add_argument("-g", metavar="N", type=int, default=GROUP, help="code N frames together (default: %(default)s)")
+    p.add_argument("--recoverable", action="store_true", help="write files that `scx recover` can save parts of")
     a = ap.parse_args(argv)
+    if a.cmd == "recover":
+        return a.run(a)
+    if a.g < 1:
+        ap.error("-g must be at least 1")
     try:
         import PIL  # noqa: F401
     except ImportError:
@@ -215,7 +232,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             if out in outs:
                 raise ScxError(f"another run was packed to {out}")
             outs.add(out)
-            written = pack_run(files, out, max(1, a.t), a.f)
+            written = pack_run(files, out, max(1, a.t), a.f, a.g, a.recoverable)
         except (ScxError, OSError) as e:
             failed += 1
             print(f"FAILED  {rel}: {e}", file=sys.stderr, flush=True)
