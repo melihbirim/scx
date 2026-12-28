@@ -55,7 +55,8 @@ Anything that takes screenshots all the time.
     From Python: `SequenceWriter(group=60)`.
   - Against `zstd -19 --long=30` on raw frames: 26% smaller in total, and smaller on 310 of the
     361 runs. SCX encodes 7 to 20x faster.
-  - Needs memory: the pixels of 60 frames, 373 MB at 1080p. While writing 1.1 to 2.2x that, up to 10x
+  - Needs memory: the pixels of 60 frames, 373 MB at 1080p (one frame of a run: 24 MB at the median,
+    17.5 ms). While writing 1.1 to 2.2x that, up to 10x
     when every screen is a new full-screen photo.
   - The default mode codes each frame as it comes: ~58 MB, about the size of animated WebP.
   - Need a file that plays in every browser? `scx webpanim DIR -o run.webp` (Rust and CLI only).

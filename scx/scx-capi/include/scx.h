@@ -68,8 +68,10 @@ int scx_seq_encoder_new(uint32_t width, uint32_t height, uint32_t channels, uint
 
 /* Group mode, for storing finished runs: up to `group` frames (0 = 60) are held and coded
    together, so each can copy from all the others before it. Smaller files; the group's pixels
-   stay in memory (60 frames of 1080p RGB: 373 MB) in the encoder and in the decoder, and any
-   frame decodes with its whole group. Fewer frames per group are used when `group` of them do
+   stay in memory (60 frames of 1080p RGB: 373 MB) in the encoder, and a frame decodes only
+   after the frames of its group before it. The decoder holds one frame and what the later
+   frames changed in it; for a group of screenshots with few colours, and after
+   scx_seq_decoder_take_group, the whole group. Fewer frames per group are used when `group` of them do
    not fit in one block (65535 rows, 2^28 pixels). Same functions from here on. */
 int scx_seq_encoder_new_grouped(uint32_t width, uint32_t height, uint32_t channels, uint32_t group,
                                 const ScxEncodeOptions *opt, ScxSeqEncoder **enc);
@@ -94,7 +96,7 @@ typedef struct ScxSeqDecoder ScxSeqDecoder;
 
 /* Open a sequence held in memory. `data` must stay valid and unchanged until
    scx_seq_decoder_free. Gives the frame count and the size of every frame: check it before
-   decoding untrusted input. A group-mode file decodes a whole group at once: up to 65535 rows
+   decoding untrusted input. A group-mode file can decode a whole group at once: up to 65535 rows
    and 2^28 pixels, whatever the frame size. */
 int scx_seq_decoder_new(const uint8_t *data, size_t len, uint32_t threads, ScxSeqDecoder **dec,
                         uint32_t *frames, uint32_t *width, uint32_t *height, uint32_t *channels);

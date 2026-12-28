@@ -38,8 +38,57 @@ outputs: `corpus2/`, `bench.py`.
 
 - What the check costs, measured before SCH1: 187 and 124 Mpx/s without it on GUI-360. On six OSWorld runs
   it adds 12–43% to the encode time at level 5 and 47–72% at level 0.
-- Group mode keeps up to 60 frames in memory, 373 MB at 1080p, when writing and reading. Peak while writing:
-  1.0x that for SCH1 blocks, 2.1x for SCX7 blocks, up to 10x when every screen is a new full-screen photo.
+- Group mode keeps up to 60 frames in memory, 373 MB at 1080p, when writing and when reading frames in
+  order. Peak while writing: 1.0x that for SCH1 blocks, 2.1x for SCX7 blocks, up to 10x when every screen
+  is a new full-screen photo. Reading one frame of an SCH1 block takes less: see the next section.
+
+## Single frames of a group
+
+Reading one frame of a group used to decode the whole group. The reader now decodes an SCH1 block in one
+frame buffer, up to the frame asked for, and keeps the pixels each frame overwrote so that it can move
+between frames afterwards. The files do not change, and files written before read the same way.
+Method, every table and the raw data: [scx/scx-seekbench](scx/scx-seekbench/README.md).
+
+361 OSWorld runs, 8,748 frames, `group=60`, 346.34 MB. 20 random frames per run, each in a new process,
+3 times with the order of the readers rotated, 5 workers, Apple M2 Pro. Time from opening the file to the
+pixels, with the index. 622,725 seeks over all readers and ways of writing, every frame compared with
+the source, none different.
+
+| One frame, new reader | p50 ms | p90 | p95 | p99 | Peak RSS p50 MB | max MB |
+|---|---:|---:|---:|---:|---:|---:|
+| Whole group (before) | 40.4 | 89.6 | 112.8 | 208.2 | 121.4 | 320.3 |
+| In place (now) | 17.5 | 65.7 | 82.6 | 141.9 | 23.8 | 195.1 |
+
+- By length of run, p50 before and now: 1–10 frames 13.8 and 8.8 ms, 11–30 frames 32.5 and 18.3 ms,
+  31–50 frames 58.0 and 25.0 ms (peak RSS p50 309 and 43.8 MB). First frame 39.9 and 4.8 ms, middle 39.7
+  and 19.2, last 40.0 and 29.1.
+- With the file out of the page cache (`F_NOCACHE`, not a purge): 40.9 and 17.9 ms. With `mmap`: 17.4 ms.
+- From Python, first frame of a new `SequenceReader`: p50 39.6 to 17.5 ms, p99 214.8 to 144.9 ms,
+  process RSS p50 167.2 to 101.0 MB.
+- What it costs: later frames from the same reader. Before, the group was decoded and another frame
+  was a pointer: 0.00 ms. Now p50 0.59 ms, p90 3.53, p99 15.12 (Python 0.23 to 0.81 ms, p90 0.66 to 3.72).
+  Reading every frame in order: 16.5 and 16.8 CPU s for the corpus; from Python 112.6 and 113.0 s.
+- Ways of writing that were measured and not taken, each read the fastest way it can be:
+
+  | Written as | MB | against now | Seek p50 ms |
+  |---|---:|---:|---:|
+  | Groups of 30 | 381.30 | +10.1% | 14.5 |
+  | Groups of 16 | 455.46 | +31.5% | 11.2 |
+  | Groups of 12 | 504.53 | +45.7% | 9.8 |
+  | Groups of 8 | 596.62 | +72.3% | 8.2 |
+  | Groups of 4 | 858.09 | +147.8% | 6.2 |
+  | No copies from more than one frame back | 473.12 | +36.6% | 14.5 |
+  | Group size by run length (three rules) | 467.86–629.14 | +35–82% | 7.0–9.1 |
+  | Every frame against a key frame only | 2,865.99–3,721.57 | 8–11x | 7.3–8.0 |
+
+  Copies from far back are what makes the files small, so each of these gives up size for time.
+  Choosing the group size per run with the measured times in hand, the best any encoder could do,
+  gives 14.5 ms within 2% more bytes and 13.2 ms within 5%. Not worth a second container.
+- Not measured: BBM (no build of it was at hand) and the machine of the 199.94 ms figure in
+  `scx/SPRINT.md`. That figure, scaled by 17.5/40.4, would be 87 ms against BBM Compact's 111.49 ms.
+  This is arithmetic, not a measurement.
+- A block that needs a copy the logs cannot reach is decoded whole, as before. The reader in
+  `scx-wasm` still decodes whole blocks.
 
 ## Recoverable archives
 

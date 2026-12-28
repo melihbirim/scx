@@ -8,8 +8,9 @@
 //!
 //! Group mode (format SCXG), for finished runs: up to `group` frames are stacked into one tall SCX7
 //! image, so a frame can copy from every earlier frame of its group, and they share one palette and
-//! one set of tables. Smaller, but a group is held in memory by the encoder and the decoder, and
-//! any frame decodes with its whole group.
+//! one set of tables. Smaller, but a group is held in memory by the encoder, and a frame decodes
+//! only after the frames of its group before it. The decoder reads SCH1 blocks one frame at a time
+//! (`predictive::Seeker`); it decodes other blocks whole and holds them.
 //!
 //! "SCXG" | u32 frame count N | u32 group | u32 frame height | ceil(N / group) x u32 block length |
 //! blocks (SCX7 images, each `group` frames high, the last one what is left)
@@ -207,6 +208,12 @@ impl SeqEncoder {
     }
 }
 
+/// For measurements: false makes this thread's SCH1 encoder keep every copy within one frame's distance.
+#[cfg(feature = "seek-experiments")]
+pub fn experiment_far_copies(on: bool) {
+    crate::predictive::FAR.set(on);
+}
+
 /// Encode `frames` (each `w*h*channels` bytes). `key_interval` = 1 codes every frame alone.
 pub fn encode_sequence(frames: &[&[u8]], w: usize, h: usize, channels: usize, key_interval: usize, opt: &Options) -> Vec<u8> {
     let mut e = SeqEncoder::new(w, h, channels, key_interval, opt).expect("bad sequence parameters");
@@ -293,7 +300,8 @@ pub fn sequence_len(data: &[u8]) -> Result<usize, String> {
 
 /// Frame-by-frame decoder over a sequence held in memory. `next` steps forward; `frame(k)` jumps
 /// (decoding from the nearest earlier key frame, or onward from the current frame when that is
-/// closer). Holds one decoded frame; in group mode also the group it is in.
+/// closer). Holds one decoded frame; in group mode also the group it is in, or, for an SCH1 block,
+/// one frame and what each frame read so far changed in the frame before it.
 pub struct SeqDecoder<'a> {
     data: &'a [u8],
     ix: Index,
@@ -304,6 +312,11 @@ pub struct SeqDecoder<'a> {
     cur: Option<Image>,
     ctx: Option<FrameCtx>,
     block: Option<(usize, Vec<u8>)>, // group mode: the decoded group and its number
+    /// group mode, SCH1 blocks: the reader of single frames of a group and its number, in place of `block`
+    seeker: Option<(usize, crate::predictive::Seeker<'a>)>,
+    /// How a frame of an SCH1 block is read: 0 the whole group, 1 the group up to the frame, 2 in place
+    /// without logs, 3 in place.
+    mode: u8,
 }
 
 impl<'a> SeqDecoder<'a> {
@@ -330,7 +343,7 @@ impl<'a> SeqDecoder<'a> {
                 return Err("frame size changed inside a sequence".into());
             }
         }
-        Ok(SeqDecoder { data, ix, threads: threads.max(1), dims, pos: 0, cur: None, ctx: None, block: None })
+        Ok(SeqDecoder { data, ix, threads: threads.max(1), dims, pos: 0, cur: None, ctx: None, block: None, seeker: None, mode: 3 })
     }
 
     pub fn len(&self) -> usize {
@@ -346,12 +359,24 @@ impl<'a> SeqDecoder<'a> {
         self.pos
     }
 
-    // Keep the group alive for the lifetime of the returned slice.
-    fn group_bytes(&mut self, index: usize) -> Result<&[u8], String> {
-        let g = self.ix.block(index).map_err(|_| format!("frame {index} is missing: this archive was recovered without it"))?;
-        let k = index - self.ix.spans[g].0;
+    /// For measurements: how frames of SCH1 blocks are read (see `mode`).
+    #[cfg(feature = "seek-experiments")]
+    pub fn set_seek_mode(&mut self, mode: u8) {
+        self.reset();
+        self.mode = mode;
+    }
+
+    /// For measurements: bytes of decoded pixels held now.
+    #[cfg(feature = "seek-experiments")]
+    pub fn held(&self) -> usize {
+        self.block.as_ref().map_or(0, |b| b.1.len()) + self.seeker.as_ref().map_or(0, |s| s.1.held()) + self.cur.as_ref().map_or(0, |c| c.data.len())
+    }
+
+    /// Decode group `g` whole and keep it.
+    fn load_group(&mut self, g: usize) -> Result<(), String> {
         if self.block.as_ref().map(|b| b.0) != Some(g) {
             self.block = None; // before decoding the next one: never two groups in memory
+            self.seeker = None;
             let (a, b) = self.ix.ranges[g];
             match decode_frame_ctx(&self.data[a..b], None, None, self.threads) {
                 Ok((img, _)) => self.block = Some((g, img.data)),
@@ -361,19 +386,71 @@ impl<'a> SeqDecoder<'a> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Frame `k` of group `g` from its SCH1 block without decoding the group whole. False: decode it whole.
+    fn seek(&mut self, g: usize, k: usize) -> Result<bool, String> {
+        use crate::predictive::{Seeker, Stop};
+        let (a, b) = self.ix.ranges[g];
+        let data = &self.data[a..b];
+        if self.mode == 0 || !data.starts_with(crate::predictive::MAGIC) || self.block.as_ref().map(|b| b.0) == Some(g) {
+            return Ok(false);
+        }
+        #[cfg(feature = "seek-experiments")]
+        if self.mode == 1 {
+            self.reset();
+            self.block = Some((usize::MAX, crate::predictive::decode_first(data, k + 1)?.data));
+            return Ok(true);
+        }
+        for fresh in [false, true] {
+            if fresh || self.seeker.as_ref().map(|s| s.0) != Some(g) {
+                self.block = None;
+                self.seeker = None;
+                let s = Seeker::new(data, true, self.mode == 3)?;
+                // A block may give its frames another height than the file does: then only the whole block will do.
+                if s.pixels().len() != self.dims.0 * self.dims.1 * 3 {
+                    return Ok(false);
+                }
+                self.seeker = Some((g, s));
+            }
+            match self.seeker.as_mut().unwrap().1.frame(k) {
+                Ok(_) => return Ok(true),
+                Err(Stop::Bad(e)) => {
+                    self.reset();
+                    return Err(e);
+                }
+                // without logs: a frame before the last one read, once more from the start
+                Err(Stop::Far) if self.mode == 2 && !fresh => {}
+                Err(Stop::Far) => break,
+            }
+        }
+        self.seeker = None;
+        Ok(false)
+    }
+
+    // Keep the group alive for the lifetime of the returned slice.
+    fn group_bytes(&mut self, index: usize) -> Result<&[u8], String> {
+        let g = self.ix.block(index).map_err(|_| format!("frame {index} is missing: this archive was recovered without it"))?;
+        let k = index - self.ix.spans[g].0;
         let (w, h, ch) = self.dims;
-        let px = &self.block.as_ref().unwrap().1[k * w * h * ch..(k + 1) * w * h * ch];
-        Ok(px)
+        let size = w * h * ch;
+        if self.seek(g, k)? {
+            return Ok(match &self.seeker {
+                Some(s) => s.1.pixels(),
+                None => &self.block.as_ref().unwrap().1[k * size..],
+            });
+        }
+        self.load_group(g)?;
+        Ok(&self.block.as_ref().unwrap().1[k * size..(k + 1) * size])
     }
 
     /// Transfer an aligned group to the caller. Subsequent indexed reads
     /// decode afresh, so caller mutations never enter the reader cache.
     pub fn take_group(&mut self, k: usize) -> Result<Vec<u8>, String> {
-        let Some(&(_, n)) = self.ix.block(k).ok().map(|g| &self.ix.spans[g]).filter(|s| s.0 == k) else {
-            return Err("expected a group boundary".into());
-        };
-        self.group_bytes(k)?;
-        self.pos = k + n;
+        let g = self.ix.block(k).ok().filter(|&g| self.ix.spans[g].0 == k).ok_or("expected a group boundary")?;
+        self.load_group(g)?;
+        self.pos = k + self.ix.spans[g].1;
         Ok(self.block.take().unwrap().1)
     }
 
@@ -478,6 +555,7 @@ impl<'a> SeqDecoder<'a> {
         self.cur = None;
         self.ctx = None;
         self.block = None;
+        self.seeker = None;
         self.pos = 0;
     }
 }
@@ -504,6 +582,34 @@ pub fn decode_sequence_frame(data: &[u8], k: usize, threads: usize) -> Result<Im
 #[cfg(test)]
 mod borrowed_tests {
     use super::*;
+
+    /// Groups of full-colour frames are SCH1 blocks, read one frame at a time: any order gives the frames,
+    /// and so does a whole group taken in between.
+    #[test]
+    fn single_frames_of_groups_in_any_order() {
+        let size = 64 * 64 * 3;
+        let noise = |seed: usize| -> Vec<u8> { (0..size).map(|i| ((i * 2654435761 + seed * 40503) >> 7) as u8).collect() };
+        // 0 1 0 2 0 1 2: every group of three copies from two frames up
+        let frames: Vec<Vec<u8>> = [0, 1, 0, 2, 0, 1, 2, 2].iter().map(|&k| noise(k)).collect();
+        let refs: Vec<&[u8]> = frames.iter().map(|f| &f[..]).collect();
+        let bytes = SeqEncoder::rgb_batch(64, 64, 3, &Options::default(), &refs).unwrap();
+        assert!(bytes[16 + 4 * 3..].starts_with(b"SCH1"));
+        let mut dec = SeqDecoder::new(&bytes, 1).unwrap();
+        for k in [2, 0, 1, 7, 5, 3, 4, 6, 2, 2, 1, 0, 6, 7] {
+            assert!(dec.frame_bytes(Some(k)).unwrap().unwrap() == frames[k], "frame {k}");
+        }
+        assert!(dec.take_group(3).unwrap() == frames[3..6].concat());
+        assert!(dec.frame_bytes(None).unwrap().unwrap() == frames[6]);
+        assert!(dec.frame(4).unwrap().data == frames[4]);
+        assert!(dec.next().unwrap().unwrap().data == frames[5]);
+        let mut k = 0;
+        decode_sequence(&bytes, 1, |i, img| {
+            assert!(img.data == frames[i]);
+            k += 1;
+        })
+        .unwrap();
+        assert_eq!(k, 8);
+    }
 
     #[test]
     fn alternating_views_and_owned_frames_across_groups() {

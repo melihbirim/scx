@@ -151,6 +151,21 @@ Coded as a separate plane with the same tile mode logic. Fully opaque tiles set 
 - **Check:** the encoder reads the block back against the source pixels before it accepts it.
 - **Compatibility:** 0.4.1 and older stop with "not an SCX7 file". Later versions must keep reading these blocks. A change to the layout needs a new magic.
 
+## Single frames of an SCH1 block (reader only, format unchanged)
+- **Why:** a frame of a group was read by decoding the whole group: 60 frames of 1080p are 373 MB written to read 6. Numbers: `REPORT.md`, "Single frames of a group".
+- **One frame of memory** (`predictive::Seeker`). Frame k + 1 is decoded over frame k, pixel by pixel in the same order. While pixel j of the new frame is decoded, the buffer holds the new frame before j and the old frame from j on. So:
+  - a copy from the same place one frame up (kind 5) is already there: no work, however long;
+  - a copy from less than a frame back reads the new frame, or, where it reaches behind the frame's start, the end of the old one, which is not written yet;
+  - the neighbours for the contexts are read the same way. The first frame starts on zeros, as the block does.
+- **Logs.** Before a pixel is replaced, the old one goes into the log of the frame that replaces it (spans in pixel order; 32 pixels ahead at a time, since new pixels come in runs). With the logs the reader
+  - follows a copy from more than one frame back (kind 6, far kinds 7 and 8): the old pixel is in the log of the first later frame that replaced it, else still in the buffer;
+  - goes back: swapping a frame's spans with the buffer turns frame k into k − 1, and the log into its opposite, so the same swap goes forward again. No decoding for a frame read before.
+- **Reading frame k** decodes frames 0 to k once. Memory: one frame and the replaced pixels. A recording where every screen is new holds as much as before.
+- **Where:** `SeqDecoder` uses it for every SCH1 block (`frame`, `next`, `frame_bytes`, the C and Python readers). `take_group` and SCX7 blocks decode whole, as before.
+- **Falls back to the whole block** when the block gives its frames another height than the file, or when looking up old pixels has taken more steps than the block has pixels (a damaged or hostile block must not cost more than a full decode).
+- **Same pixels:** a block that fails to decode whole fails here at the latest when its last frame is read; the checksum is checked before the first frame. Tests: `single_frames_in_any_order`, `damaged_blocks_read_like_the_whole_block` (3,000 damaged blocks, checksum off, against the whole-block decoder).
+- **Measured and dropped** (`scx/scx-seekbench`): groups that end every 4 to 30 frames, groups cut where the screen changes, blocks without copies from further up than one frame, frames coded against one key frame. All make single frames cheaper to read and the files 10% to 10x larger: copies from frames far back are what makes group mode small.
+
 ## Recoverable archives (container SCXA)
 - **Why:** SCXG has one header and one table of lengths, both without a checksum. One wrong bit there, or a file cut short, and no group can be read, although each block decodes alone. And nothing in a block says which frames it has.
 - **Why a new container:** 0.5.1 and older refuse an SCXG file with bytes they do not know, at its end too ("trailing bytes after sequence"). There is no place for an extension that they would skip. So SCXA has its own magic, and it is opt-in: `SequenceWriter(group=N, recoverable=True)`, `scx pack --recoverable`. SCXQ and SCXG are written as before, byte for byte.
