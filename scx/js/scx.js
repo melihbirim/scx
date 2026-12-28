@@ -89,11 +89,57 @@ export class ScxDecoder {
   }
 }
 
-// A sequence file's header and coded parts: frames (SCXQ) or groups of frames (SCXG).
+// hash32 of SPEC.md. Only for headers and indexes, which are small: BigInt is slow.
+function hash32(b) {
+  const M = (1n << 64n) - 1n, K = 0x9e3779b97f4a7c15n;
+  let h = ((BigInt(b.length) * K) & M) ^ 0x5ca1ab1en;
+  const word = (at, end) => { let w = 0n; for (let i = end - 1; i >= at; i--) w = (w << 8n) | BigInt(b[i]); return w; };
+  const whole = b.length - (b.length % 8);
+  for (let at = 0; at < whole; at += 8) {
+    h = ((h ^ word(at, at + 8)) * K) & M;
+    h = ((h << 29n) | (h >> 35n)) & M;
+  }
+  h = ((h ^ word(whole, b.length)) * K) & M;
+  h = ((h ^ (h >> 32n)) * K) & M;
+  return Number(h >> 32n);
+}
+
+// An archive (SCXA): groups with a 48-byte header each, then an index with a copy of every header.
+function archiveIndex(b, v) {
+  if (b[4] > 1) throw new Error("this archive needs a newer version of SCX");
+  const damaged = () => new Error("the archive is damaged or cut short; scx recover saves the groups that are intact");
+  const u = (at) => v.getUint32(at, true);
+  const start = b.length < 100 ? -1 : b.length - u(b.length - 4), n = start < 0 || start + 100 > b.length ? 0 : u(start + 12);
+  // magic, version 1, kind 1 (index); its size; its two hashes
+  if (start < 0 || start + 52 + 48 * n !== b.length || u(start) !== u(0) || b[start + 4] !== 1 || b[start + 5] !== 1 ||
+      hash32(b.subarray(start, start + 44)) !== u(start + 44) || hash32(b.subarray(start + 48)) !== u(start + 40)) throw damaged();
+  const length = u(start + 24), parts = [], first = [], frames = [], missing = [];
+  let at = 0, next = 0;
+  for (let e = start + 48; e < b.length - 4; e += 48) {
+    // the header in the file is the one in the index, which has no magic and no hash
+    if (Number(v.getBigUint64(e, true)) !== at || at + 48 > start || u(at) !== u(start) || b[at + 5] !== 0 ||
+        hash32(b.subarray(at, at + 44)) !== u(at + 44)) throw damaged();
+    for (let i = 4; i < 44; i++) if (b[at + i] !== b[e + 4 + i]) throw damaged();
+    const from = u(at + 16), count = u(at + 20), end = at + 48 + u(at + 36);
+    if (from < next || !count || from + count > length || end > start) throw damaged();
+    if (from > next) missing.push([next, from - next]);
+    parts.push(b.subarray(at + 48, end));
+    first.push(from);
+    frames.push(count);
+    at = end;
+    next = from + count;
+  }
+  if (at !== start) throw damaged();
+  if (next < length) missing.push([next, length - next]);
+  return { grouped: true, length, height: u(start + 32), parts, first, frames, missing };
+}
+
+// A sequence file's header and coded parts: frames (SCXQ) or groups of frames (SCXG, SCXA).
 function sequenceIndex(bytes) {
   const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
   const magic = String.fromCharCode(...b.subarray(0, 4)), grouped = magic === "SCXG";
+  if (magic === "SCXA") return archiveIndex(b, v);
   if (!(grouped && b.length >= 16) && !(magic === "SCXQ" && b.length >= 12)) throw new Error("not an SCX sequence");
   const length = v.getUint32(4, true), every = v.getUint32(8, true), height = grouped ? v.getUint32(12, true) : 0;
   if (grouped && (!every || !height)) throw new Error("bad sequence header");
@@ -108,7 +154,8 @@ function sequenceIndex(bytes) {
     pos += len;
   }
   if (pos !== b.length) throw new Error("trailing bytes after sequence");
-  return { grouped, length, every, height, parts };
+  const first = parts.map((_, k) => k * every), frames = first.map((f) => Math.min(every, length - f));
+  return { grouped, length, every, height, parts, first, frames, missing: [] };
 }
 
 /** Split an SCXQ sequence file into its coded frames (decode them in order). Files written in
@@ -119,7 +166,7 @@ export function scxqFrames(bytes) {
   return s.parts;
 }
 
-/** A sequence file (either kind) read with a ScxDecoder, which it keeps for itself:
+/** A sequence file (any kind) read with a ScxDecoder, which it keeps for itself:
  *    const seq = new ScxSequence(await ScxDecoder.load(), fileBytes);
  *    for (let k = 0; k < seq.length; k++) show(seq.frame(k)); */
 export class ScxSequence {
@@ -127,6 +174,8 @@ export class ScxSequence {
     this.dec = decoder;
     this.s = sequenceIndex(bytes);
     this.length = this.s.length;
+    /** Gaps in an archive that scx recover made: [first frame, frames] of each. */
+    this.missing = this.s.missing;
     this.at = -1; // last frame decoded, or the group held (grouped)
     decoder.reset();
   }
@@ -136,14 +185,17 @@ export class ScxSequence {
     const { dec, s } = this, x = dec.x;
     if (!(Number.isInteger(k) && k >= 0 && k < this.length)) throw new Error("frame index out of range");
     if (s.grouped) {
-      const g = Math.floor(k / s.every), part = s.parts[g];
+      const inside = (g) => g >= 0 && k >= s.first[g] && k < s.first[g] + s.frames[g];
+      const g = inside(this.at) ? this.at : s.first.findIndex((_, g) => inside(g));
+      if (g < 0) throw new Error(`frame ${k} is missing: this archive was recovered without it`);
       if (this.at !== g) {
+        const part = s.parts[g];
         this.at = -1;
         dec.put(part);
         dec.result(x.scx_dec_block(dec.d, dec.buf, part.length, s.height));
         this.at = g;
       }
-      return dec.result(x.scx_dec_block_frame(dec.d, k % s.every));
+      return dec.result(x.scx_dec_block_frame(dec.d, k - s.first[g]));
     }
     const key = k - k % Math.max(1, s.every);
     let from = this.at + 1, r;
@@ -173,20 +225,108 @@ export class ScxEncoder {
   }
 
   run(fn, pixels, width, height, channels, level) {
-    const x = this.x, n = pixels.length;
-    const p = x.scx_alloc(n);
-    try {
-      new Uint8Array(x.memory.buffer, p, n).set(pixels);
-      const rc = x[fn](p, n, width >>> 0, height >>> 0, channels >>> 0, level >>> 0);
-      // views are made after the call: encoding may grow (and so move) the memory
-      if (rc !== OK) {
-        const msg = new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.scx_enc_error(), x.scx_enc_error_len()));
-        throw new Error("SCX encoder: " + msg);
-      }
-      return new Uint8Array(x.memory.buffer, x.scx_enc_out(), x.scx_enc_out_len()).slice();
-    } finally {
-      x.scx_dealloc(p, n);
+    return runEncoder(this.x, pixels, (p, n) => this.x[fn](p, n, width >>> 0, height >>> 0, channels >>> 0, level >>> 0));
+  }
+}
+
+// copy pixels in, call(pointer, length), copy the encoder's output out
+function runEncoder(x, pixels, call) {
+  const n = pixels.length;
+  const p = x.scx_alloc(n);
+  try {
+    new Uint8Array(x.memory.buffer, p, n).set(pixels);
+    const rc = call(p, n);
+    // views are made after the call: encoding may grow (and so move) the memory
+    if (rc !== OK) {
+      const msg = new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.scx_enc_error(), x.scx_enc_error_len()));
+      throw new Error("SCX encoder: " + msg);
     }
+    return new Uint8Array(x.memory.buffer, x.scx_enc_out(), x.scx_enc_out_len()).slice();
+  } finally {
+    x.scx_dealloc(p, n);
+  }
+}
+
+// ---- Stream packets (SCXP, STREAM_PROTOCOL.md) ----
+//
+// A live stream over a network that may drop, repeat, reorder or damage messages. One packet is
+// one message (a WebSocket binary message, a WebTransport datagram, ...); sending it is yours.
+//
+//   const dec = await ScxPacketDecoder.load();
+//   ws.onmessage = (m) => {
+//     const r = dec.push(new Uint8Array(m.data));
+//     if (r.status === "ok") ctx.putImageData(new ImageData(r.rgba, r.width, r.height), 0, 0);
+//     else if (dec.needsKeyframe) ws.send("key");   // your own message: the sender then calls encode(..., true)
+//   };
+
+/** push() statuses, by number as the wasm module and the C library return them. */
+export const PACKET_STATUS = ["ok", "need-keyframe", "duplicate", "out-of-order", "corrupt-packet", "invalid-reference", "unsupported-version", "wrong-stream", "too-large"];
+
+export class ScxPacketDecoder {
+  /** streamId (BigInt): decode only that stream; without it the decoder follows the stream of
+   *  the last key frame. Frames over maxPixels (default 2^26) are refused. */
+  static async load(source = undefined, { maxPixels = 0, streamId = undefined } = {}) {
+    return new ScxPacketDecoder(await instantiate(source), { maxPixels, streamId });
+  }
+
+  constructor(exports, { maxPixels = 0, streamId = undefined } = {}) {
+    this.x = exports;
+    this.d = exports.scx_pkt_dec_new(maxPixels >>> 0);
+    if (streamId !== undefined) exports.scx_pkt_dec_pin(this.d, BigInt.asUintN(64, BigInt(streamId)));
+    this.buf = 0;
+    this.cap = 0;
+  }
+
+  /** Take one packet. Returns {status}; with status "ok" also the verified frame: width, height,
+   *  channels, rgba (a view valid until the next push), seq and streamId (BigInt), key. Any other
+   *  status leaves the last frame as it was. Never throws on bad data. */
+  push(bytes) {
+    const x = this.x;
+    ScxDecoder.prototype.put.call(this, bytes); // same fields: x, buf, cap
+    const status = PACKET_STATUS[x.scx_pkt_dec_push(this.d, this.buf, bytes.length)];
+    if (status !== "ok") return { status };
+    const get = (k) => x.scx_pkt_dec_get(this.d, k);
+    const width = Number(get(0)), height = Number(get(1));
+    // the view is made after the call: decoding may grow (and so move) the memory
+    const rgba = new Uint8ClampedArray(x.memory.buffer, x.scx_pkt_dec_rgba(this.d), width * height * 4);
+    return { status, width, height, channels: Number(get(2)), key: get(3) === 1n, seq: BigInt.asUintN(64, get(4)), streamId: BigInt.asUintN(64, get(5)), rgba };
+  }
+
+  /** True while nothing decodes until a key frame arrives: ask the sender for one. */
+  get needsKeyframe() { return this.x.scx_pkt_dec_get(this.d, 6) === 1n; }
+
+  /** Forget the stream position and the reference: after connecting to another source. */
+  reset() { this.x.scx_pkt_dec_reset(this.d); }
+
+  free() {
+    if (this.buf) this.x.scx_dealloc(this.buf, this.cap);
+    this.x.scx_pkt_dec_free(this.d);
+    this.buf = this.cap = this.d = 0;
+  }
+}
+
+export class ScxPacketEncoder {
+  /** streamId (BigInt) names this run of the encoder; default random. A key frame every
+   *  keyInterval frames; level as ScxEncoder.scx. */
+  static async load(source = undefined, options = {}) {
+    return new ScxPacketEncoder(await instantiate(source), options);
+  }
+
+  constructor(exports, { streamId = undefined, keyInterval = 60, level = 1 } = {}) {
+    this.x = exports;
+    this.streamId = BigInt.asUintN(64, BigInt(streamId ?? crypto.getRandomValues(new BigUint64Array(1))[0]));
+    this.e = exports.scx_pkt_enc_new(this.streamId, keyInterval >>> 0, level >>> 0);
+  }
+
+  /** Code packed pixels into the next packet (a new Uint8Array). A key frame when forceKey (a
+   *  receiver asked), every keyInterval frames, and when the size or channels change. */
+  encode(pixels, width, height, channels = 4, forceKey = false) {
+    return runEncoder(this.x, pixels, (p, n) => this.x.scx_pkt_enc_encode(this.e, p, n, width >>> 0, height >>> 0, channels >>> 0, forceKey ? 1 : 0));
+  }
+
+  free() {
+    this.x.scx_pkt_enc_free(this.e);
+    this.e = 0;
   }
 }
 
