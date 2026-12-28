@@ -187,7 +187,7 @@ impl Table {
             let mut prev: i64 = -1;
             let mut sum = 0u64;
             for _ in 0..nnz - 1 {
-                let s = prev + 1 + r.varint()? as i64;
+                let s = (prev + 1).wrapping_add(r.varint()? as i64);
                 if s < 0 || s as usize >= alphabet || s as usize == largest {
                     return Err("bad table symbol".into());
                 }
