@@ -91,6 +91,51 @@ static int sequence(uint32_t ch, uint32_t group) {
     return 0;
 }
 
+/* an archive with a damaged group: the others come back under their own numbers, the source is not changed */
+static int recovery(uint32_t ch) {
+    const uint32_t w = 160, h = 120, n = 20, group = 6;
+    const size_t stride = ch * w;
+    uint8_t *frames = malloc(stride * h * n);
+    for (uint32_t t = 0; t < n; t++) make_frame(frames + t * stride * h, w, h, ch, stride, t);
+    ScxSeqEncoder *enc;
+    uint8_t *file, *report, *saved; size_t file_len, report_len, saved_len;
+    scx_seq_encoder_new(w, h, ch, 6, NULL, &enc);
+    if (scx_seq_encoder_finish_archive(enc, &file, &file_len) != SCX_ERR_ARG) { printf("archive without group mode accepted\n"); return 1; }
+    if (scx_seq_encoder_new_grouped(w, h, ch, group, NULL, &enc) != SCX_OK) return 1;
+    for (uint32_t t = 0; t < n; t++) scx_seq_encoder_add(enc, frames + t * stride * h, stride);
+    if (scx_seq_encoder_finish_archive(enc, &file, &file_len) != SCX_OK || memcmp(file, "SCXA", 4)) { printf("archive: %s\n", scx_last_error()); return 1; }
+    /* the second group starts after the header (48 bytes) and block of the first; damage its block, cut the index off */
+    size_t second = 48 + ((size_t)file[36] | (size_t)file[37] << 8 | (size_t)file[38] << 16);
+    file[second + 100] ^= 0x10;
+    uint8_t *before = malloc(file_len);
+    memcpy(before, file, file_len);
+    if (scx_recover(file, file_len - 30, 2, 0, &report, &report_len, NULL, NULL) != SCX_OK) { printf("report: %s\n", scx_last_error()); return 1; }
+    scx_free(report, report_len);
+    if (scx_recover(file, file_len - 30, 2, 0, &report, &report_len, &saved, &saved_len) != SCX_OK || !saved || report[0] != '{') { printf("recover: %s\n", scx_last_error()); return 1; }
+    if (memcmp(before, file, file_len)) { printf("recover changed its source\n"); return 1; }
+    ScxSeqDecoder *dec; uint32_t nf, dw, dh, dc, first, count; int present;
+    if (scx_seq_decoder_new(saved, saved_len, 1, &dec, &nf, &dw, &dh, &dc) != SCX_OK || nf != n) { printf("saved archive: %s\n", scx_last_error()); return 1; }
+    for (uint32_t k = 0; k < n; k++) {
+        const uint8_t *px; size_t px_len;
+        const int lost = k / group == 1, rc = scx_seq_decoder_frame(dec, k, &px, &px_len);
+        if (scx_seq_decoder_span(dec, k, &first, &count, &present) != SCX_OK || first != k / group * group || count != (k < 18 ? 6u : 2u) || present == lost) { printf("span of frame %u\n", k); return 1; }
+        if (lost ? rc != SCX_ERR_CORRUPT : rc != SCX_OK || px_len != stride * h || memcmp(px, frames + k * stride * h, px_len)) { printf("saved frame %u rc=%d\n", k, rc); return 1; }
+    }
+    if (scx_seq_decoder_span(dec, n, &first, &count, &present) != SCX_END) { printf("span after the end\n"); return 1; }
+    scx_seq_decoder_free(dec);
+    scx_free(report, report_len);
+    scx_free(saved, saved_len);
+    /* nothing to save */
+    if (scx_recover(file, 40, 1, 0, &report, &report_len, &saved, &saved_len) != SCX_OK || saved || saved_len) { printf("recover made something of nothing\n"); return 1; }
+    scx_free(report, report_len);
+    if (scx_recover(NULL, 0, 1, 0, &report, &report_len, NULL, NULL) != SCX_ERR_ARG) return 1;
+    scx_free(file, file_len);
+    free(before);
+    free(frames);
+    printf("ok: recovery channels %u\n", ch);
+    return 0;
+}
+
 /* lossless WebP output: a RIFF/WEBP/VP8L file of the right size (decoding needs libwebp) */
 static int webp(uint32_t ch) {
     const uint32_t w = 97, h = 61;
@@ -113,6 +158,6 @@ static int webp(uint32_t ch) {
 
 int main(void) {
     for (uint32_t ch = 1; ch <= 4; ch++)
-        if (roundtrip(ch) || sequence(ch, 0) || sequence(ch, 7) || sequence(ch, 60) || webp(ch)) return 1;
+        if (roundtrip(ch) || sequence(ch, 0) || sequence(ch, 7) || sequence(ch, 60) || recovery(ch) || webp(ch)) return 1;
     return 0;
 }

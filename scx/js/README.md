@@ -52,6 +52,9 @@ const seq = new ScxSequence(await ScxDecoder.load(), fileBytes);
 const f = seq.frame(seq.length - 1);
 ```
 
+A file saved by `scx recover` can lack frames. `seq.missing` lists the gaps as `[first frame, count]`, and `seq.frame(k)` throws
+for a frame in one. The others keep their numbers.
+
 Frames of a stream decode in order. After a damaged frame, `decode` returns `need-key` until the next key
 frame. It can't see that a frame never arrived. If your transport can lose frames, number them and
 call `dec.reset()` after a gap.

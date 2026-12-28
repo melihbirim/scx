@@ -62,12 +62,40 @@ with scx.SequenceWriter("run.scxq", group=60) as w: ...
 r = scx.SequenceReader("run.scxq")                # reads both kinds
 ```
 
+### Damaged files
+
+```python
+with scx.SequenceWriter("run.scxq", group=20, recoverable=True) as w: ...
+
+report = scx.recover_archive("run.scxq", "saved.scxq")   # the source is only read
+r = scx.SequenceReader("saved.scxq")
+r.missing                                         # [range(20, 40)]: r[20] raises ScxError, r[40] is still frame 40
+```
+
+With `recoverable=True` every group has its own frame numbers and checksums. When the file is damaged or cut later, all intact
+groups can be saved. A damaged group is lost whole: use a group smaller than the run. Versions up to 0.5.1 can't
+read these files. `recover_archive` never replaces a file. Without a second path it only reports:
+
+| | |
+|---|---|
+| `recovered_frames`, `recovery_percent` | 100 only when nothing is missing |
+| `recovered_groups` | `group`, `first_frame`, `last_frame`, `frames`, `offset`, `bytes`, `header_from_index` |
+| `missing_frames` | `first_frame`, `last_frame`, `frames` of each gap |
+| `damage` | `offset`, `bytes`, `group` (`None`: not known), `reason` |
+| `archive` | `width`, `height`, `channels`, `frames`, the missing ones included. `None`: no group was found |
+| `index` | `"intact"`, `"damaged"` or `"missing"` |
+| `verification` | what was checked: hashes that were right, groups and frames that were decoded, parts that were refused |
+
+The same from the shell: `scx recover run.scxq [-o saved.scxq] [--png DIR] [--report FILE.json]`. PNGs are named by frame number
+(`frame_000040.png`). Exit code 0 when every frame was saved, else 1.
+
 ## Packing agent runs
 
 ```sh
 pip install "scx-codec[pillow]"
 scx pack runs/                # runs/a/*.png -> runs/a.scxq and runs/a.scxq.json
 scx pack runs/ -o packed/     # the same tree somewhere else
+scx pack runs/ --recoverable -g 20   # files that `scx recover` can save parts of
 ```
 
 One file per folder of PNGs, in step order (`step_10` after `step_2`). Every frame is read back and
@@ -125,7 +153,7 @@ P and 1 images are stored as RGB(A) or L, same pixels. (`scx.encode` and `Sequen
 - `level` 0 (fastest) to 9 (smallest), default 5. `threads` does not change the output.
 - Decode refuses images over `max_pixels` (default 2^28).
 - `ValueError` for bad arguments. `scx.ScxError` for corrupt data. Pixels are checksummed. The
-  frame count and group size in a `.scxq` file are not.
+  frame count and group size in a `.scxq` file are not, unless it was written with `recoverable=True`.
 - Native calls release the GIL. One reader or writer can be shared by threads: its calls run one at a
   time. For parallel reads, open one reader per thread. After a fork, open the reader in the child.
 - To stop on SIGTERM, raise or call `sys.exit()` in the handler: the `with` block then saves the run.
