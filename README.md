@@ -81,6 +81,20 @@ with scx.SequenceWriter("run.scxq", key_interval=60) as w:
 Every step is in `run.scxq.part` when `add` returns. An exception in the loop still writes the file.
 After a kill, `scx.recover("run.scxq.part", "run.scxq")` saves every step. Then delete the `.part` file.
 
+### Files that survive damage
+
+One wrong byte in the header of a `.scxq` file, or a cut download, can make all of it unreadable. With `--recoverable`
+every group of frames carries its own numbers and checksums:
+
+```sh
+scx pack runs/ --recoverable -g 20
+scx recover runs/a.scxq -o saved.scxq     # a report, and a new file with every intact group
+```
+
+Frames keep their numbers, and missing ones are listed, never invented. The damaged file is not changed.
+It costs 0.01% in size. But a damaged group is lost whole, and a run of up to 60 frames is one group: with smaller groups you lose
+less and store more. `-g 20` makes the OSWorld runs 21% larger. Versions up to 0.5.1 can't read these files.
+
 ### Hugging Face dataset
 
 One `.scxq` file per trajectory.

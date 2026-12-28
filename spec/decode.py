@@ -452,11 +452,55 @@ def decode_sch1(data):
 
 # ---------------------------------------------------------------- 5. Sequences
 
+def archive_groups(data):
+    """The groups of an SCXA file: (first frame, number of frames, rows of a frame, block), and the frames of the archive."""
+    def header(at):
+        need(0 <= at <= len(data) - 48, "truncated archive")
+        h = struct.unpack("<4s4B10I", data[at:at + 48])
+        need(h[0] == b"SCXA" and h[1] == 1 and h[4] == 0 and h[14] == hash32(data[at:at + 44]), "archive header")
+        return h
+    start = len(data) - int.from_bytes(data[-4:], "little")
+    index = header(start)
+    _, _, kind, channels, _, archive, number, _, _, total, w, rows, size, check, _ = index
+    listed = data[start + 48:]
+    need(kind == 1 and size == len(listed) == 48 * number + 4 and check == hash32(listed), "index")
+    groups, at, frame = [], 0, 0
+    for k in range(number):
+        entry = listed[48 * k:48 * k + 48]
+        need(int.from_bytes(entry[:8], "little") == at and entry[8:] == data[at + 4:at + 44], "index entry")
+        h = header(at)
+        need(h[2] == 0 and (h[3], h[5], h[9], h[10], h[11]) == (channels, archive, total, w, rows), "group of another archive")
+        first, count, size = h[7], h[8], h[12]
+        block = data[at + 48:at + 48 + size]
+        need(first >= frame and count and first + count <= total and hash32(block) == h[13], "group")
+        groups.append((first, count, rows, block))
+        at, frame = at + 48 + size, first + count
+    need(at == start, "bytes between the groups and the index")
+    return groups, total
+
+
+def block_frames(block, count, rows):
+    tall = decode_sch1(block) if block[:4] == b"SCH1" else decode_scx7(block).image
+    need(tall.height == rows * count, "block height")
+    n = tall.width * rows * tall.channels
+    for k in range(count):
+        yield Image(tall.width, rows, tall.channels, tall.pixels[k * n:(k + 1) * n])
+
+
 def frames(data):
-    """All images in a file, in order."""
+    """All images in a file, in order. None for a frame that a recovered archive lacks."""
     magic = data[:4]
     if magic == b"SCX7":
         yield decode_scx7(data).image
+        return
+    if magic == b"SCXA":
+        groups, total = archive_groups(data)
+        at = 0
+        for first, count, rows, block in groups:
+            yield from [None] * (first - at)
+            yield from block_frames(block, count, rows)
+            at = first + count
+        yield from [None] * (total - at)
         return
     r = Bytes(data)
     r.take(4)
@@ -471,14 +515,9 @@ def frames(data):
         count, group, rows = r.u32(), r.u32(), r.u32()
         need(group and rows, "sequence header")
         for size in [r.u32() for _ in range((count + group - 1) // group)]:
-            block = r.take(size)
-            tall = decode_sch1(block) if block[:4] == b"SCH1" else decode_scx7(block).image
             here = min(group, count)
             count -= here
-            need(tall.height == rows * here, "block height")
-            n = tall.width * rows * tall.channels
-            for k in range(here):
-                yield Image(tall.width, rows, tall.channels, tall.pixels[k * n:(k + 1) * n])
+            yield from block_frames(r.take(size), here, rows)
     need(r.pos == len(data), "bytes after the sequence")
 
 
@@ -497,6 +536,8 @@ if __name__ == "__main__":
         sys.exit(__doc__)
     with open(sys.argv[1], "rb") as f:
         images = list(frames(f.read()))
+    if None in images:
+        sys.exit(f"frames {[k for k, i in enumerate(images) if i is None]} are missing")
     with open(sys.argv[2], "wb") as f:
         f.write(png(images))
     print(f"{len(images)} x {images[0].width}x{images[0].height}, {images[0].channels} channels")

@@ -81,6 +81,12 @@ int scx_seq_encoder_add(ScxSeqEncoder *enc, const uint8_t *px, size_t stride);
 /* Write the file to *out / *out_len (free with scx_free). Frees the encoder in all cases. */
 int scx_seq_encoder_finish(ScxSeqEncoder *enc, uint8_t **out, size_t *out_len);
 
+/* The same for a group-mode encoder, but the file is an archive (SCXA): every group carries its number,
+   its frame numbers and checksums, so scx_recover saves all intact groups when a part of the file is
+   damaged. 128 bytes larger for one group, 92 more for each further one. Versions up to 0.5.1
+   cannot read it. The scx_seq_decoder functions below read both. */
+int scx_seq_encoder_finish_archive(ScxSeqEncoder *enc, uint8_t **out, size_t *out_len);
+
 /* Free an encoder without writing the file. NULL is ignored. */
 void scx_seq_encoder_free(ScxSeqEncoder *enc);
 
@@ -101,12 +107,27 @@ int scx_seq_decoder_next(ScxSeqDecoder *dec, const uint8_t **px, size_t *px_len)
 /* Frame k (0-based): decodes from the nearest earlier key frame, or on from the current frame
    when that is closer. *px as for scx_seq_decoder_next. */
 int scx_seq_decoder_frame(ScxSeqDecoder *dec, uint32_t k, const uint8_t **px, size_t *px_len);
-/* SCXG only. k must start a group. Caller owns packed pixels until
+/* The frames decoded together with frame k: the first, how many, *present = 1. A recovered archive can lack
+   frames; scx_seq_decoder_frame then fails for them, and this gives the gap around k and *present = 0.
+   SCX_END when k is after the last frame. */
+int scx_seq_decoder_span(const ScxSeqDecoder *dec, uint32_t k, uint32_t *first, uint32_t *frames, int *present);
+/* Group mode only. k must start a group. Caller owns packed pixels until
    scx_free(*px, *px_len). Invalidates earlier borrowed frame pointers. */
 int scx_seq_decoder_take_group(ScxSeqDecoder *dec, uint32_t k, uint8_t **px, size_t *px_len);
 
 /* NULL is ignored. */
 void scx_seq_decoder_free(ScxSeqDecoder *dec);
+
+/* ---- Recovery --------------------------------------------------------------------------
+   Find the intact groups of a damaged, cut or half-written archive (scx_seq_encoder_finish_archive). `data` is only
+   read. A group counts as intact when the checksums of its header and payload are right, it belongs to this
+   archive, and it decodes. *report is JSON (UTF-8, *report_len bytes, no NUL at the end): recovered groups and
+   frames, missing frames, damaged places, percent. *archive is a new archive of the intact groups, or NULL
+   when there is none; the frames keep their numbers, and the missing ones stay missing. Pass NULL for both
+   `archive` and `archive_len` for the report alone. Free both with scx_free. Groups with more than max_pixels
+   pixels (0 = 2^28) are not decoded and count as missing. SCX_OK also when nothing could be saved. */
+int scx_recover(const uint8_t *data, size_t len, uint32_t threads, size_t max_pixels,
+                uint8_t **report, size_t *report_len, uint8_t **archive, size_t *archive_len);
 
 /* ---- Live streams ----------------------------------------------------------------------
    Frame in, coded frame out (send each as it is coded); nothing is kept but the previous frame.

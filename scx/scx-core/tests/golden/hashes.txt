@@ -91,3 +91,7 @@ c72c3a5ee19e51de ../../spec/samples/rgb_photo_level0.scx
 de67de8cad09e5c2 ../../spec/samples/rgba_photo.scx
 e12477f6d5e93cfb ../../spec/samples/gray_alpha_photo.scx
 2d10277569115e84 ../../spec/samples/narrow.scx
+d3de953a01f8158c ../../spec/samples/archive.scxq
+76a54c8efab72b85 ../fuzz/seeds_seq/a_c1_g1.scxq
+5c1b46f0765b2545 ../fuzz/seeds_seq/a_c3_g3.scxq
+edd679365c1fd5d5 ../fuzz/seeds_seq/a_c4_g60.scxq

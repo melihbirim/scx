@@ -41,6 +41,34 @@ outputs: `corpus2/`, `bench.py`.
 - Group mode keeps up to 60 frames in memory, 373 MB at 1080p, when writing and reading. Peak while writing:
   1.0x that for SCH1 blocks, 2.1x for SCX7 blocks, up to 10x when every screen is a new full-screen photo.
 
+## Recoverable archives
+
+`recoverable=True` / `scx pack --recoverable`, measured against the same frames without it, on all 361 OSWorld runs (8,748 screenshots,
+18.1 gigapixels). The frames come from the packed dataset, whose pixels were compared with the PNGs when it was made.
+
+| One thread, Apple M2 Pro in Low Power Mode, CPU time, best of two | Group mode, 0.5.1 | Group mode, now | Recoverable |
+|---|---|---|---|
+| Size, groups of 60 | 346,337,674 bytes | the same bytes | 346,383,882 bytes, 0.013% more |
+| Encode | 316 Mpx/s | 317 | 316 |
+| Decode | 1,312 Mpx/s | 1,317 | 1,309 |
+
+The container costs 128 bytes for one group and 92 for each further one. On the smallest run, 31 screenshots in 5,671 bytes, that
+is 2.3%. It is the only run over 0.5%.
+
+**What it saves depends on the group size.** A damaged group is lost whole, and these runs have at most 50 screenshots, so
+with groups of 60 each run is one group: one wrong byte in it and nothing is left. Smaller groups lose less and store more. One random
+wrong bit per run, index lost too; every recovered pixel compared with the source:
+
+| Frames per group | 361 runs, 1 to 50 screenshots: size | Frames saved | 38 runs, 60 to 100 screenshots: size | Frames saved | Saved when cut at a random place |
+|---|---|---|---|---|---|
+| 60 | +0.01% | 0% | +0.01% | 43% | 23% |
+| 30 | +10% | | | | |
+| 20 | +21% | | +38% | 77% | 30% |
+| 10 | +51% | 65% | +92% | 88% | 35% |
+| 5 | +115% | | | | |
+
+Sizes are against groups of 60 without `recoverable`. Recovery reads, checks and decodes 30 MB of archive a second on one thread.
+
 ## Single screenshots
 
 | Bits per pixel | 28 web pages | 8 desktops with photo wallpaper | OSWorld, every 8th | GUI-360 (Excel) |

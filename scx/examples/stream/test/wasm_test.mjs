@@ -16,7 +16,27 @@ for (const [name, hashes] of Object.entries(ref)) {
   for (let k = 0; k < seq.length; k++) check(seq.frame(k), k, "in order");
   for (const k of [15, 0, 7, 8, 3, 3, 12]) check(seq.frame(k), k, "jump");
   for (const k of [-1, 16, 1.5]) try { seq.frame(k); fail(`${name} frame ${k} accepted`); } catch { /* expected */ }
-  if (name.endsWith("_group")) {
+  if (seq.missing.length) fail(`${name} has gaps`);
+  if (name.endsWith("_archive")) {
+    try { scxqFrames(file); fail("scxqFrames split an archive"); } catch { /* expected */ }
+    for (let at = 0; at < file.length; at++) { // headers and index are checked when it is opened, a group when it is read
+      if (at >= 48 && at < file.length - 200 && at % 1499) continue;
+      const bad = Uint8Array.from(file); bad[at] ^= 1;
+      let opened;
+      try { opened = new ScxSequence(dec, bad); } catch { continue; }
+      if (at < 48 || at >= file.length - 196) fail(`${name}: wrong byte ${at} in a header or the index accepted`);
+      let refused = 0;
+      for (const k of [0, 6, 12]) try { check(opened.frame(k), k, `byte ${at} wrong`); } catch { refused++; }
+      if (refused !== 1) fail(`${name}: byte ${at} wrong, ${refused} groups refused`);
+    }
+    for (let n = 0; n < file.length; n += n < 200 ? 1 : 97) try { new ScxSequence(dec, file.subarray(0, n)); fail(`${name} cut at ${n} accepted`); } catch { /* expected */ }
+    const saved = new ScxSequence(dec, readFileSync(`${dir}/${name.replace("_archive", "_saved")}`));
+    if (saved.length !== 16 || JSON.stringify(saved.missing) !== "[[6,6]]") fail(`${name}: gaps ${JSON.stringify(saved.missing)}`);
+    for (let k = 0; k < 16; k++) {
+      if (k < 6 || k > 11) check(saved.frame(k), k, "saved");
+      else try { saved.frame(k); fail(`missing frame ${k} shown`); } catch (e) { if (!/missing/.test(e.message)) fail(e.message); }
+    }
+  } else if (name.endsWith("_group")) {
     try { scxqFrames(file); fail("scxqFrames split a grouped file"); } catch { /* expected */ }
     const bad = Uint8Array.from(file); bad[bad.length - 20] ^= 1;
     const broken = new ScxSequence(dec, bad);

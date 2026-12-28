@@ -19,7 +19,7 @@ fn add(h: &mut u64, img: &Image) {
 fn stored_files_decode_to_the_same_pixels() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let list = include_str!("golden/hashes.txt");
-    assert_eq!(list.lines().count(), 93);
+    assert_eq!(list.lines().count(), 97);
     let mut bad = Vec::new();
     for (want, name) in list.lines().map(|l| l.split_once(' ').unwrap()) {
         let data = std::fs::read(dir.join(name)).expect(name);

@@ -17,7 +17,8 @@ SCX stores 8-bit pixels with 1 to 4 channels, without loss. The first four bytes
 | `SCX7` | one image (section 3) | `.scx` | 0.1.0 |
 | `SCXQ` | a sequence, each frame coded against the one before (section 5) | `.scxq` | 0.1.0 |
 | `SCXG` | a sequence, up to `group` frames coded together (section 5) | `.scxq` | 0.3.0 |
-| `SCH1` | a block of RGB frames inside an `SCXG` file (section 4) | | 0.5.0 |
+| `SCXA` | an archive: a sequence whose groups can be saved one by one when a part of the file is damaged (section 5) | `.scxq` | not released yet |
+| `SCH1` | a block of RGB frames inside an `SCXG` or `SCXA` file (section 4) | | 0.5.0 |
 
 **How the format changes.** A new layout gets new first bytes. Files with the first bytes above stay readable as
 described here. A reader must refuse first bytes it does not know.
@@ -25,7 +26,7 @@ described here. A reader must refuse first bytes it does not know.
 **Errors.** Where this text says that something *must* hold, a reader refuses the file if it does not. Ranges and limits given in a
 layout are musts too. A reader also refuses a file that ends too early or that has bytes left over, and a block with a wrong checksum.
 
-**What checksums do not cover.** The headers of sequences (section 5) have none. And nothing in a frame says which frame came before
+**What checksums do not cover.** The headers of `SCXQ` and `SCXG` files (section 5) have none; those of `SCXA` have. And nothing in a frame says which frame came before
 it: if a frame of an `SCXQ` file or of a live stream is lost, the frames after it, up to the next key frame, may decode to wrong pixels without
 an error. Whoever cuts or sends a sequence must take care of that.
 
@@ -459,7 +460,55 @@ A block of more than one frame must have at most 2^28 pixels.
 
 Every block can be decoded alone. Within a block the pixels come in order, except that the photo tiles of an SCX7 block come first.
 
-### 5.3 The .json files
+### 5.3 SCXA
+
+An `SCXG` sequence in which every group says itself what it is, so that the others can be read when a part of the file is lost. The file is groups, one after the other, and
+then one index. Each has a header of 48 bytes and a payload:
+
+```
+"SCXA"
+u8      version, 1
+u8      kind: 0 = group, 1 = index
+u8      channels
+u8      0
+u32     archive id
+u32     group number
+u32     first frame
+u32     number of frames
+u32     number of frames of the archive
+u32     width
+u32     rows f of one frame
+u32     length of the payload
+u32     checksum of the payload       (2.3)
+u32     checksum of the 44 bytes before
+        payload
+```
+
+The payload of a **group** is a block as in 5.2. Groups are numbered from 0, in the order of their frames. The archive id is the payload checksum of group 0, or the checksum
+of no bytes when there are no frames. The archive id, channels, width, f and number of frames of the archive are the same in all headers of a file. A group has at least one
+frame, its frames are below the number of frames of the archive, and its rows are at most 65535.
+
+The **index** has the number of groups in the file as its group number, and 0 for first frame and number of frames. Its payload:
+
+```
+for each group, in order:
+    u64     offset of its header in the file
+    40 bytes    bytes 4 to 43 of its header
+u32     length of the index, header included
+```
+
+So the last four bytes of a file say where the index starts. The first group is at offset 0, each other one starts where the one before ends, and the index where the last
+one ends.
+
+**Missing groups.** Group numbers and first frames must rise from group to group, but may skip some. The frames that no group has are *missing*: an archive made by recovery
+lacks what could not be saved. A reader must say so when such a frame is asked for, and never give the other frames new numbers.
+
+**Recovery.** When a file is not as described, its intact groups can be found without the index: look for headers with a right checksum everywhere. Accept a group only if the
+checksum of its payload is right too, its header agrees with the others of the same archive, and it decodes to the size in its header. If the index is intact, a group
+must be one that it lists, and its copy can replace a damaged header. If two groups claim the same number or frames and no index says which is right, accept neither. A file cut short
+has no index, but every header has the number of frames of the archive, so the missing frames are known.
+
+### 5.4 The .json files
 
 `scx pack` and the recorder write a file `<name>.scxq.json` next to a sequence, with the names or times of the frames. It is not part of the format, and no
 decoder needs it.
@@ -471,6 +520,7 @@ decoder needs it.
 | Width and height of an image or block | 65535 |
 | Pixels of a block with more than one frame | 2^28 |
 | Frames of a sequence | 2^32 − 1 |
+| Payload of a group in an `SCXA` file | 2^32 − 1 bytes |
 | Palette ranks with their own symbol | 4095 |
 | Remembered colours | 16384 |
 | Length of a copy | SCX7: to the end of the band. SCH1: 65535 |
@@ -537,6 +587,7 @@ L is 0, so symbol 0 of S is a literal with bitlen(2 − 0 − 1) = 1 bit from RA
 | `rgba_photo.scx` | 4 channels, photo tile and transparent pixels |
 | `key_frames.scxq` | `SCXQ`, 8 frames, key frames 0 and 5: palettes with remembered colours, reused tables, photo tiles |
 | `group_few_colours.scxq` | `SCXG`, two `SCX7` blocks of 3 and 2 frames |
+| `archive.scxq` | `SCXA`, three `SCH1` groups of 3, 3 and 2 frames |
 | `group_desktop.scxq` | `SCXG`, an `SCH1` block of 8 frames with every kind of token, then an `SCX7` block of one frame |
 
-They were written by SCX 0.5.1. Encoders may write other bytes for the same pixels. Tests check that the released decoder and `spec/decode.py` both read them.
+They were written by SCX 0.5.1, `archive.scxq` by the version after it. Encoders may write other bytes for the same pixels. Tests check that the released decoder and `spec/decode.py` both read them.
