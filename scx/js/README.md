@@ -82,7 +82,8 @@ const { blob, type, before, after } = await optimize(file);
 - JPEG: the browser's lossy WebP (`quality`, default 0.85), only if smaller.
 - SVG and anything else: returned as is.
 - Never returns a bigger file.
-- A PNG with transparency is returned as is: a canvas would change its colors.
+- A PNG with transparency also becomes a lossless WebP. It is returned as is if it is interlaced or
+  animated, or has 16 bits per sample, a color profile, an unusual gamma or EXIF data.
 
 ## Notes
 
