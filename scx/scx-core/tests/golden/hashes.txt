@@ -79,3 +79,15 @@ ab49026ff62288ee tests/golden/v0.3.0_bad_tables.scx
 289d81519eca89b1 ../fuzz/seeds_seq/h_flat_g3.scxq
 ba3676e14af78c06 ../fuzz/seeds_seq/h_photo_g5.scxq
 918fe5e788eb408b ../fuzz/seeds_seq/h_ui_g4.scxq
+d348d0206f6116d7 ../../spec/samples/gray_alpha.scx
+4444af1b8952d0f2 ../../spec/samples/gray_photo.scx
+4444af1b8952d0f2 ../../spec/samples/gray_photo_level0.scx
+d5b8e0651a4cffba ../../spec/samples/group_desktop.scxq
+cb5aabb2a35ff898 ../../spec/samples/group_few_colours.scxq
+9a2ce78b9d2a2f3b ../../spec/samples/key_frames.scxq
+c72c3a5ee19e51de ../../spec/samples/rgb_photo.scx
+c72c3a5ee19e51de ../../spec/samples/rgb_photo_level0.scx
+6423e4206f474002 ../../spec/samples/rgb_text.scx
+de67de8cad09e5c2 ../../spec/samples/rgba_photo.scx
+e12477f6d5e93cfb ../../spec/samples/gray_alpha_photo.scx
+2d10277569115e84 ../../spec/samples/narrow.scx
