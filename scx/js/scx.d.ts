@@ -25,6 +25,36 @@ export class ScxDecoder {
   free(): void;
 }
 
+export type PacketStatus = "ok" | "need-keyframe" | "duplicate" | "out-of-order" | "corrupt-packet" | "invalid-reference" | "unsupported-version" | "wrong-stream" | "too-large";
+/** Statuses by number, as the wasm module and the C library return them. */
+export const PACKET_STATUS: PacketStatus[];
+
+export type PacketResult =
+  | { status: "ok"; width: number; height: number; channels: number; key: boolean; seq: bigint; streamId: bigint; rgba: Uint8ClampedArray }
+  | { status: Exclude<PacketStatus, "ok"> };
+
+/** Receiver of a live stream of SCXP packets (STREAM_PROTOCOL.md): gives a frame only when it is
+ *  exactly the sender's. One packet = one message of your transport. */
+export class ScxPacketDecoder {
+  static load(source?: WasmSource, options?: { maxPixels?: number; streamId?: bigint }): Promise<ScxPacketDecoder>;
+  /** Take one packet. `rgba` is a view valid until the next push. Never throws on bad data. */
+  push(bytes: Uint8Array): PacketResult;
+  /** True while nothing decodes until a key frame arrives: ask the sender for one. */
+  readonly needsKeyframe: boolean;
+  /** Forget the stream position and the reference: after connecting to another source. */
+  reset(): void;
+  free(): void;
+}
+
+/** Sender of a live stream of SCXP packets. */
+export class ScxPacketEncoder {
+  static load(source?: WasmSource, options?: { streamId?: bigint; keyInterval?: number; level?: number }): Promise<ScxPacketEncoder>;
+  readonly streamId: bigint;
+  /** The next packet. A key frame when forceKey, every keyInterval frames, and when the size or channels change. */
+  encode(pixels: Pixels, width: number, height: number, channels?: 1 | 2 | 3 | 4, forceKey?: boolean): Uint8Array;
+  free(): void;
+}
+
 /** Split an SCXQ sequence file into its coded frames. Throws on a file written in group mode. */
 export function scxqFrames(bytes: Uint8Array | ArrayBuffer): Uint8Array[];
 

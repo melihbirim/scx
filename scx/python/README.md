@@ -62,6 +62,29 @@ with scx.SequenceWriter("run.scxq", group=60) as w: ...
 r = scx.SequenceReader("run.scxq")                # reads both kinds
 ```
 
+## Live streams over a lossy network
+
+`StreamEncoder` gives bare coded frames: a receiver that misses one cannot tell. `PacketEncoder`
+wraps each frame in a packet ([STREAM_PROTOCOL.md](../STREAM_PROTOCOL.md), 60 bytes of header)
+and `PacketDecoder` gives a frame only when it is exactly the sender's. One packet is one message
+of your transport (WebSocket, WebTransport, UDP); sending it is yours.
+
+```python
+enc = scx.PacketEncoder(key_interval=60, level=0)      # sender; a new random stream id
+packet = enc.encode(frame, key=viewer_asked)           # bytes
+
+dec = scx.PacketDecoder(stream_id=None)                # receiver; stream_id pins one stream
+status = dec.push(packet)                              # scx.PacketStatus
+if status == scx.PacketStatus.OK:
+    show(dec.frame())                                  # a new array, yours
+elif dec.needs_keyframe:
+    ask_sender_for_key()                               # your own message
+```
+
+Lost, repeated, reordered and damaged packets, packets of another stream and deltas coded against
+other pixels each give their own status and never a frame. `scx.packet_info(packet)` reads a
+header without decoding.
+
 ## Packing agent runs
 
 ```sh

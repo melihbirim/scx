@@ -19,6 +19,7 @@
 //! in raster order. Matches may reach anywhere earlier in the image, across bands and photo pixels.
 
 pub mod bits;
+pub mod packet;
 mod fastphoto;
 mod photo;
 mod predictive;

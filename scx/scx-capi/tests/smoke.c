@@ -111,7 +111,43 @@ static int webp(uint32_t ch) {
     return 0;
 }
 
+/* stream packets: lose every 5th, repeat every 3rd; each frame out must be the frame sent */
+static int packets(void) {
+    const uint32_t w = 80, h = 50, ch = 3;
+    const size_t n = (size_t)w * h * ch, stride = ch * w + 5;
+    uint8_t *img = malloc(stride * h), *sent = malloc(n * 40);
+    ScxPacketEncoder *enc; ScxPacketDecoder *dec;
+    if (scx_packet_encoder_new(42, 8, NULL, &enc) != SCX_OK || scx_packet_decoder_new(0, 1, &dec) != SCX_OK) return 1;
+    scx_packet_decoder_pin(dec, 42);
+    const uint8_t *px; size_t px_len; ScxPacketInfo info;
+    if (scx_packet_decoder_frame(dec, &px, &px_len, &info) != SCX_END) { printf("packets: frame before any packet\n"); return 1; }
+    int ok = 0, waited = 0;
+    for (uint32_t k = 0; k < 40; k++) {
+        for (uint32_t y = 0; y < h; y++)
+            for (uint32_t x = 0; x < ch * w; x++)
+                sent[k * n + y * ch * w + x] = img[y * stride + x] = (uint8_t)(y < k ? 200 + x % ch : 30);
+        const uint8_t *p; size_t len; int key;
+        if (scx_packet_encoder_encode(enc, img, w, h, ch, stride, scx_packet_decoder_needs_keyframe(dec) && k % 2, &p, &len, &key) != SCX_OK) { printf("packets: %s\n", scx_last_error()); return 1; }
+        if (scx_packet_info(p, len, &info) != SCX_PACKET_OK || info.seq != k || info.stream_id != 42 || info.width != w || info.payload_len + SCX_PACKET_HEADER_LEN != len || (int)info.key != key) { printf("packets: bad header\n"); return 1; }
+        if (k % 5 == 4) continue;
+        int st = scx_packet_decoder_push(dec, p, len);
+        if (k % 3 == 0 && scx_packet_decoder_push(dec, p, len) != SCX_PACKET_DUPLICATE) { printf("packets: repeat accepted\n"); return 1; }
+        if (st == SCX_PACKET_NEED_KEYFRAME) { waited++; continue; }
+        if (st != SCX_PACKET_OK || scx_packet_decoder_frame(dec, &px, &px_len, &info) != SCX_OK || info.seq != k || px_len != n || memcmp(px, sent + k * n, n)) { printf("packets: frame %u status %d\n", k, st); return 1; }
+        ok++;
+    }
+    uint8_t junk[SCX_PACKET_HEADER_LEN] = "SCXP\1";
+    if (scx_packet_decoder_push(dec, junk, sizeof junk) != SCX_PACKET_CORRUPT_PACKET || scx_packet_decoder_push(dec, NULL, 0) != SCX_PACKET_ERR) { printf("packets: junk accepted\n"); return 1; }
+    if (ok < 16 || waited == 0) { printf("packets: %d ok, %d waited\n", ok, waited); return 1; }
+    printf("ok: packets (%d frames, %d waited for a key frame)\n", ok, waited);
+    scx_packet_decoder_free(dec);
+    scx_packet_encoder_free(enc);
+    free(img); free(sent);
+    return 0;
+}
+
 int main(void) {
+    if (packets()) return 1;
     for (uint32_t ch = 1; ch <= 4; ch++)
         if (roundtrip(ch) || sequence(ch, 0) || sequence(ch, 7) || sequence(ch, 60) || webp(ch)) return 1;
     return 0;

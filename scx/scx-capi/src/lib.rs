@@ -589,3 +589,209 @@ pub unsafe extern "C" fn scx_stream_encoder_free(enc: *mut ScxStreamEncoder) {
         drop(Box::from_raw(enc));
     }
 }
+
+// ---------------------------------------------------------------- stream packets (SCXP)
+
+pub const SCX_PACKET_OK: i32 = 0;
+pub const SCX_PACKET_NEED_KEYFRAME: i32 = 1;
+pub const SCX_PACKET_DUPLICATE: i32 = 2;
+pub const SCX_PACKET_OUT_OF_ORDER: i32 = 3;
+pub const SCX_PACKET_CORRUPT_PACKET: i32 = 4;
+pub const SCX_PACKET_INVALID_REFERENCE: i32 = 5;
+pub const SCX_PACKET_UNSUPPORTED_VERSION: i32 = 6;
+pub const SCX_PACKET_WRONG_STREAM: i32 = 7;
+pub const SCX_PACKET_TOO_LARGE: i32 = 8;
+/// Not a packet status: a NULL argument, or a bug (see scx_last_error).
+pub const SCX_PACKET_ERR: i32 = -1;
+
+/// A packet's header, or the frame a decoder holds (then payload_len and ref_seq are 0).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ScxPacketInfo {
+    pub stream_id: u64,
+    pub seq: u64,
+    pub ref_seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub channels: u32,
+    pub key: u32,
+    pub payload_len: u32,
+}
+
+pub struct ScxPacketEncoder(scx_core::packet::PacketEncoder);
+pub struct ScxPacketDecoder(scx_core::packet::PacketDecoder);
+
+/// Check a packet without decoding it and read its header. Returns a packet status.
+///
+/// # Safety
+/// `packet` must point to `len` readable bytes; `info` may be NULL.
+#[no_mangle]
+pub unsafe extern "C" fn scx_packet_info(packet: *const u8, len: usize, info: *mut ScxPacketInfo) -> i32 {
+    if packet.is_null() {
+        set_err("bad argument");
+        return SCX_PACKET_ERR;
+    }
+    match scx_core::packet::parse(std::slice::from_raw_parts(packet, len)) {
+        Ok((h, _)) => {
+            if !info.is_null() {
+                *info = ScxPacketInfo { stream_id: h.stream_id, seq: h.seq, ref_seq: h.ref_seq, width: h.width as u32, height: h.height as u32, channels: h.channels as u32, key: h.key as u32, payload_len: h.payload_len as u32 };
+            }
+            SCX_PACKET_OK
+        }
+        Err(s) => s as i32,
+    }
+}
+
+/// Create a packet encoder for stream `stream_id`; key_interval 0 = 60; `opt` may be NULL.
+///
+/// # Safety
+/// `enc` must be a valid pointer.
+#[no_mangle]
+pub unsafe extern "C" fn scx_packet_encoder_new(stream_id: u64, key_interval: u32, opt: *const ScxEncodeOptions, enc: *mut *mut ScxPacketEncoder) -> i32 {
+    if enc.is_null() {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    let key = if key_interval == 0 { 60 } else { key_interval as usize };
+    *enc = Box::into_raw(Box::new(ScxPacketEncoder(scx_core::packet::PacketEncoder::new(stream_id, key, &core_options(opt)))));
+    SCX_OK
+}
+
+/// Code the next frame into a packet, owned by the encoder and valid until its next call.
+///
+/// # Safety
+/// `px` must point to at least stride*(height-1) + channels*width readable bytes; out pointers
+/// valid (`is_key` may be NULL).
+#[no_mangle]
+pub unsafe extern "C" fn scx_packet_encoder_encode(enc: *mut ScxPacketEncoder, px: *const u8, width: u32, height: u32, channels: u32, stride: usize, force_key: i32, packet: *mut *const u8, packet_len: *mut usize, is_key: *mut i32) -> i32 {
+    let (w, h, ch) = (width as usize, height as usize, channels as usize);
+    if enc.is_null() || px.is_null() || packet.is_null() || packet_len.is_null() || w == 0 || h == 0 || w > 65535 || h > 65535 || !(1..=4).contains(&ch) {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    if stride < ch * w {
+        set_err("stride < channels*width");
+        return SCX_ERR_ARG;
+    }
+    let src = std::slice::from_raw_parts(px, stride * (h - 1) + ch * w);
+    guard(SCX_ERR_ARG, || {
+        let out = (*enc).0.encode(&packed(src, w, h, ch, stride), w, h, ch, force_key != 0)?;
+        *packet = out.as_ptr();
+        *packet_len = out.len();
+        if !is_key.is_null() {
+            *is_key = (out[5] & 1) as i32;
+        }
+        Ok(SCX_OK)
+    })
+}
+
+/// NULL is ignored.
+///
+/// # Safety
+/// `enc` must come from scx_packet_encoder_new and not be used afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn scx_packet_encoder_free(enc: *mut ScxPacketEncoder) {
+    if !enc.is_null() {
+        drop(Box::from_raw(enc));
+    }
+}
+
+/// Create a packet decoder; max_pixels 0 = 2^26, threads 0 = 1.
+///
+/// # Safety
+/// `dec` must be a valid pointer.
+#[no_mangle]
+pub unsafe extern "C" fn scx_packet_decoder_new(max_pixels: u64, threads: u32, dec: *mut *mut ScxPacketDecoder) -> i32 {
+    if dec.is_null() {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    let max = usize::try_from(max_pixels).unwrap_or(usize::MAX);
+    *dec = Box::into_raw(Box::new(ScxPacketDecoder(scx_core::packet::PacketDecoder::new(max, threads as usize))));
+    SCX_OK
+}
+
+/// Decode only stream `stream_id`.
+///
+/// # Safety
+/// `dec` must come from scx_packet_decoder_new.
+#[no_mangle]
+pub unsafe extern "C" fn scx_packet_decoder_pin(dec: *mut ScxPacketDecoder, stream_id: u64) {
+    if !dec.is_null() {
+        (*dec).0.pin(stream_id);
+    }
+}
+
+/// Take one packet. Returns a packet status (SCX_PACKET_OK: scx_packet_decoder_frame has the new
+/// frame).
+///
+/// # Safety
+/// `dec` must come from scx_packet_decoder_new; `packet` must point to `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn scx_packet_decoder_push(dec: *mut ScxPacketDecoder, packet: *const u8, len: usize) -> i32 {
+    if dec.is_null() || packet.is_null() {
+        set_err("bad argument");
+        return SCX_PACKET_ERR;
+    }
+    let data = std::slice::from_raw_parts(packet, len);
+    match catch_unwind(AssertUnwindSafe(|| (*dec).0.push(data))) {
+        Ok(s) => s as i32,
+        Err(_) => {
+            (*dec).0.reset();
+            set_err("internal error");
+            SCX_PACKET_ERR
+        }
+    }
+}
+
+/// The last verified frame: *px is owned by the decoder, read-only, valid until its next push
+/// that returns SCX_PACKET_OK or its free. Returns SCX_END before the first frame. `info` may be
+/// NULL.
+///
+/// # Safety
+/// `dec` must come from scx_packet_decoder_new; `px`, `px_len` valid.
+#[no_mangle]
+pub unsafe extern "C" fn scx_packet_decoder_frame(dec: *const ScxPacketDecoder, px: *mut *const u8, px_len: *mut usize, info: *mut ScxPacketInfo) -> i32 {
+    if dec.is_null() || px.is_null() || px_len.is_null() {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    let Some(f) = (*dec).0.frame() else { return SCX_END };
+    *px = f.pixels.as_ptr();
+    *px_len = f.pixels.len();
+    if !info.is_null() {
+        *info = ScxPacketInfo { stream_id: f.stream_id, seq: f.seq, width: f.width as u32, height: f.height as u32, channels: f.channels as u32, key: f.key as u32, ..Default::default() };
+    }
+    SCX_OK
+}
+
+/// 1 while the decoder waits for a key frame.
+///
+/// # Safety
+/// `dec` must come from scx_packet_decoder_new.
+#[no_mangle]
+pub unsafe extern "C" fn scx_packet_decoder_needs_keyframe(dec: *const ScxPacketDecoder) -> i32 {
+    dec.is_null() as i32 | (!dec.is_null() && (*dec).0.needs_keyframe()) as i32
+}
+
+/// Forget the stream position and the reference (the last frame stays readable).
+///
+/// # Safety
+/// `dec` must come from scx_packet_decoder_new.
+#[no_mangle]
+pub unsafe extern "C" fn scx_packet_decoder_reset(dec: *mut ScxPacketDecoder) {
+    if !dec.is_null() {
+        (*dec).0.reset();
+    }
+}
+
+/// NULL is ignored.
+///
+/// # Safety
+/// `dec` must come from scx_packet_decoder_new and not be used afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn scx_packet_decoder_free(dec: *mut ScxPacketDecoder) {
+    if !dec.is_null() {
+        drop(Box::from_raw(dec));
+    }
+}

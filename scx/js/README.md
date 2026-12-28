@@ -53,8 +53,27 @@ const f = seq.frame(seq.length - 1);
 ```
 
 Frames of a stream decode in order. After a damaged frame, `decode` returns `need-key` until the next key
-frame. It can't see that a frame never arrived. If your transport can lose frames, number them and
-call `dec.reset()` after a gap.
+frame. It can't see that a frame never arrived. If your transport can lose, repeat or reorder
+frames, use packets:
+
+```js
+import { ScxPacketDecoder, ScxPacketEncoder } from "scx-codec";
+
+const dec = await ScxPacketDecoder.load();            // { streamId: 7n } decodes only that stream
+ws.onmessage = (m) => {
+  const r = dec.push(new Uint8Array(m.data));         // one packet = one message
+  if (r.status === "ok") ctx.putImageData(new ImageData(r.rgba, r.width, r.height), 0, 0);
+  else if (dec.needsKeyframe) ws.send("key");         // your own message to the sender
+};
+
+const enc = await ScxPacketEncoder.load(undefined, { keyInterval: 60, level: 0 });
+ws.send(enc.encode(imageData.data, width, height, 4, viewerAskedForKey));
+```
+
+`push` never throws on bad data and gives a frame only when it is exactly the sender's; any other
+status (`need-keyframe`, `duplicate`, `out-of-order`, `corrupt-packet`, `invalid-reference`,
+`unsupported-version`, `wrong-stream`, `too-large`) leaves the last frame up. The packets are the
+ones the Rust, C and Python packet encoders write: [STREAM_PROTOCOL.md](../STREAM_PROTOCOL.md).
 
 ## Show SCX in a page
 

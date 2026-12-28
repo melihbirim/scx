@@ -1,0 +1,49 @@
+SCXP against BBM 0.2.0 BBP1, Python adapters of both: python3 corpus2/tools/streambench_bbp1.py BBMDIR RUN.scxq 10 60 (Apple M2 Pro, one thread).
+Same runs as streambench_packets.txt, each source frame shown 10 times; same lost packets; key frame asked one frame after a refused packet.
+CPU is process time per frame sent (encode) and per frame shown (decode). libscx and libbbm built with their default release flags.
+
+chrome_030eeff7.scxq: 260 frames (1080, 1920, 3), hold 10, key interval 60
+loss  method          bytes/frame  header  key frames  shown  wrong  encode ms/frame  decode ms/frame
+  0%  SCXP level 5           4459      60           5    260      0            13.75             1.61
+  0%  SCXP level 0           6513      60           5    260      0             3.07             1.49
+  0%  BBP1 compact           6225      40           5    260      0             2.35             5.06
+  0%  BBP1 fast              7705      40           5    260      0             2.78             4.55
+  1%  SCXP level 5           5202      60           6    254      0            14.30             1.72
+  1%  SCXP level 0           7688      60           6    254      0             3.40             1.61
+  1%  BBP1 compact           7455      40           8    254      0             2.66             5.21
+  1%  BBP1 fast              9310      40           8    254      0             2.76             4.49
+  5%  SCXP level 5           8327      60          14    233      0            14.97             2.02
+  5%  SCXP level 0          12329      60          14    233      0             3.49             1.67
+  5%  BBP1 compact          10769      40          18    233      0             2.91             5.38
+  5%  BBP1 fast             13836      40          18    233      0             2.85             4.41
+ 10%  SCXP level 5          10779      60          20    219      0            14.51             2.06
+ 10%  SCXP level 0          15887      60          20    219      0             3.65             1.71
+ 10%  BBP1 compact          12859      40          23    219      0             3.10             5.52
+ 10%  BBP1 fast             16608      40          23    219      0             2.71             4.16
+ 20%  SCXP level 5          24028      60          52    144      0            15.60             3.26
+ 20%  SCXP level 0          35373      60          52    144      0             4.50             2.14
+ 20%  BBP1 compact          24531      40          55    144      0             4.28             6.74
+ 20%  BBP1 fast             32692      40          55    144      0             2.89             3.67
+
+chrome_3299584d.scxq: 150 frames (1080, 1920, 3), hold 10, key interval 60
+loss  method          bytes/frame  header  key frames  shown  wrong  encode ms/frame  decode ms/frame
+  0%  SCXP level 5          35616      60           3    150      0            89.85             3.55
+  0%  SCXP level 0          45504      60           3    150      0             6.44             2.50
+  0%  BBP1 compact          42436      40           3    150      0             8.09            10.15
+  0%  BBP1 fast             60608      40           3    150      0             3.55             4.67
+  1%  SCXP level 5          44529      60           4    146      0            89.99             3.98
+  1%  SCXP level 0          56655      60           4    146      0             6.00             2.38
+  1%  BBP1 compact          57133      40           5    146      0             9.33            12.61
+  1%  BBP1 fast             84187      40           5    146      0             3.44             4.46
+  5%  SCXP level 5          87891      60          10    131      0            94.71             6.66
+  5%  SCXP level 0         108690      60          10    131      0             7.80             3.51
+  5%  BBP1 compact         103424      40          12    131      0            16.48            20.56
+  5%  BBP1 fast            158304      40          12    131      0             4.37             4.58
+ 10%  SCXP level 5         109236      60          14    123      0            97.52             7.45
+ 10%  SCXP level 0         135716      60          14    123      0             8.98             3.89
+ 10%  BBP1 compact         114618      40          15    123      0            17.57            19.90
+ 10%  BBP1 fast            175647      40          15    123      0             4.56             4.59
+ 20%  SCXP level 5         222922      60          28     86      0           123.54            18.39
+ 20%  SCXP level 0         271495      60          28     86      0            14.99             8.45
+ 20%  BBP1 compact         225140      40          30     86      0            40.11            50.86
+ 20%  BBP1 fast            352093      40          30     86      0             6.91             5.14

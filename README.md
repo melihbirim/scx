@@ -23,7 +23,9 @@ Numbers: [`REPORT.md`](REPORT.md).
 Pixel-exact screens that change a lot, encoded fast.
 
 - **Live screen streams.** One self-contained frame per message, key frames to recover, a wasm
-  decoder in the browser. Animated WebP is a finished file, not a stream.
+  decoder in the browser. Animated WebP is a finished file, not a stream. Over a network that
+  drops, repeats or reorders messages, the packet protocol
+  ([STREAM_PROTOCOL.md](scx/STREAM_PROTOCOL.md)) shows a frame only when it is exactly the sender's.
 - **Busy sessions.** At one screenshot a second: 23.8 KB per 1080p frame, against 28.7 for the
   best animated WebP.
 - **Encode speed.** 32 ms per 1080p frame in a sequence, against 125 ms for libwebp's animation. The

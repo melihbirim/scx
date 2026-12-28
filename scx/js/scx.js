@@ -173,20 +173,108 @@ export class ScxEncoder {
   }
 
   run(fn, pixels, width, height, channels, level) {
-    const x = this.x, n = pixels.length;
-    const p = x.scx_alloc(n);
-    try {
-      new Uint8Array(x.memory.buffer, p, n).set(pixels);
-      const rc = x[fn](p, n, width >>> 0, height >>> 0, channels >>> 0, level >>> 0);
-      // views are made after the call: encoding may grow (and so move) the memory
-      if (rc !== OK) {
-        const msg = new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.scx_enc_error(), x.scx_enc_error_len()));
-        throw new Error("SCX encoder: " + msg);
-      }
-      return new Uint8Array(x.memory.buffer, x.scx_enc_out(), x.scx_enc_out_len()).slice();
-    } finally {
-      x.scx_dealloc(p, n);
+    return runEncoder(this.x, pixels, (p, n) => this.x[fn](p, n, width >>> 0, height >>> 0, channels >>> 0, level >>> 0));
+  }
+}
+
+// copy pixels in, call(pointer, length), copy the encoder's output out
+function runEncoder(x, pixels, call) {
+  const n = pixels.length;
+  const p = x.scx_alloc(n);
+  try {
+    new Uint8Array(x.memory.buffer, p, n).set(pixels);
+    const rc = call(p, n);
+    // views are made after the call: encoding may grow (and so move) the memory
+    if (rc !== OK) {
+      const msg = new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.scx_enc_error(), x.scx_enc_error_len()));
+      throw new Error("SCX encoder: " + msg);
     }
+    return new Uint8Array(x.memory.buffer, x.scx_enc_out(), x.scx_enc_out_len()).slice();
+  } finally {
+    x.scx_dealloc(p, n);
+  }
+}
+
+// ---- Stream packets (SCXP, STREAM_PROTOCOL.md) ----
+//
+// A live stream over a network that may drop, repeat, reorder or damage messages. One packet is
+// one message (a WebSocket binary message, a WebTransport datagram, ...); sending it is yours.
+//
+//   const dec = await ScxPacketDecoder.load();
+//   ws.onmessage = (m) => {
+//     const r = dec.push(new Uint8Array(m.data));
+//     if (r.status === "ok") ctx.putImageData(new ImageData(r.rgba, r.width, r.height), 0, 0);
+//     else if (dec.needsKeyframe) ws.send("key");   // your own message: the sender then calls encode(..., true)
+//   };
+
+/** push() statuses, by number as the wasm module and the C library return them. */
+export const PACKET_STATUS = ["ok", "need-keyframe", "duplicate", "out-of-order", "corrupt-packet", "invalid-reference", "unsupported-version", "wrong-stream", "too-large"];
+
+export class ScxPacketDecoder {
+  /** streamId (BigInt): decode only that stream; without it the decoder follows the stream of
+   *  the last key frame. Frames over maxPixels (default 2^26) are refused. */
+  static async load(source = undefined, { maxPixels = 0, streamId = undefined } = {}) {
+    return new ScxPacketDecoder(await instantiate(source), { maxPixels, streamId });
+  }
+
+  constructor(exports, { maxPixels = 0, streamId = undefined } = {}) {
+    this.x = exports;
+    this.d = exports.scx_pkt_dec_new(maxPixels >>> 0);
+    if (streamId !== undefined) exports.scx_pkt_dec_pin(this.d, BigInt.asUintN(64, BigInt(streamId)));
+    this.buf = 0;
+    this.cap = 0;
+  }
+
+  /** Take one packet. Returns {status}; with status "ok" also the verified frame: width, height,
+   *  channels, rgba (a view valid until the next push), seq and streamId (BigInt), key. Any other
+   *  status leaves the last frame as it was. Never throws on bad data. */
+  push(bytes) {
+    const x = this.x;
+    ScxDecoder.prototype.put.call(this, bytes); // same fields: x, buf, cap
+    const status = PACKET_STATUS[x.scx_pkt_dec_push(this.d, this.buf, bytes.length)];
+    if (status !== "ok") return { status };
+    const get = (k) => x.scx_pkt_dec_get(this.d, k);
+    const width = Number(get(0)), height = Number(get(1));
+    // the view is made after the call: decoding may grow (and so move) the memory
+    const rgba = new Uint8ClampedArray(x.memory.buffer, x.scx_pkt_dec_rgba(this.d), width * height * 4);
+    return { status, width, height, channels: Number(get(2)), key: get(3) === 1n, seq: BigInt.asUintN(64, get(4)), streamId: BigInt.asUintN(64, get(5)), rgba };
+  }
+
+  /** True while nothing decodes until a key frame arrives: ask the sender for one. */
+  get needsKeyframe() { return this.x.scx_pkt_dec_get(this.d, 6) === 1n; }
+
+  /** Forget the stream position and the reference: after connecting to another source. */
+  reset() { this.x.scx_pkt_dec_reset(this.d); }
+
+  free() {
+    if (this.buf) this.x.scx_dealloc(this.buf, this.cap);
+    this.x.scx_pkt_dec_free(this.d);
+    this.buf = this.cap = this.d = 0;
+  }
+}
+
+export class ScxPacketEncoder {
+  /** streamId (BigInt) names this run of the encoder; default random. A key frame every
+   *  keyInterval frames; level as ScxEncoder.scx. */
+  static async load(source = undefined, options = {}) {
+    return new ScxPacketEncoder(await instantiate(source), options);
+  }
+
+  constructor(exports, { streamId = undefined, keyInterval = 60, level = 1 } = {}) {
+    this.x = exports;
+    this.streamId = BigInt.asUintN(64, BigInt(streamId ?? crypto.getRandomValues(new BigUint64Array(1))[0]));
+    this.e = exports.scx_pkt_enc_new(this.streamId, keyInterval >>> 0, level >>> 0);
+  }
+
+  /** Code packed pixels into the next packet (a new Uint8Array). A key frame when forceKey (a
+   *  receiver asked), every keyInterval frames, and when the size or channels change. */
+  encode(pixels, width, height, channels = 4, forceKey = false) {
+    return runEncoder(this.x, pixels, (p, n) => this.x.scx_pkt_enc_encode(this.e, p, n, width >>> 0, height >>> 0, channels >>> 0, forceKey ? 1 : 0));
+  }
+
+  free() {
+    this.x.scx_pkt_enc_free(this.e);
+    this.e = 0;
   }
 }
 
