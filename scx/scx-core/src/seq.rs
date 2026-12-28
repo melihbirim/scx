@@ -18,7 +18,7 @@
 //! The same blocks can be written as an archive whose groups can be recovered one by one: format SCXA, see
 //! `archive`.
 
-use crate::{archive, decode_frame_ctx, encode_checked, info, needs_reference, FrameCtx, Image, Options};
+use crate::{archive, decode_frame_ctx, decode_next, encode_checked_rows, info, needs_reference, FrameCtx, Image, Options};
 
 const SEQ_MAGIC: &[u8; 4] = b"SCXQ";
 const GROUP_MAGIC: &[u8; 4] = b"SCXG";
@@ -41,6 +41,7 @@ pub struct StreamEncoder {
     ch: usize,
     key: usize,
     opt: Options,
+    /// the previous frame; while a frame is coded against it, that frame below it
     prev: Vec<u8>,
     ctx: Option<(FrameCtx, FrameCtx)>, // the encoder's and the decoder's
     since_key: usize,
@@ -62,9 +63,15 @@ impl StreamEncoder {
         if px.len() != self.w * self.h * self.ch {
             return Err("frame size does not match the stream".into());
         }
+        self.prev.truncate(px.len()); // without a frame that was refused
         let key = force_key || self.prev.is_empty() || self.since_key >= self.key;
-        let reference = if key { None } else { Some(&self.prev[..]) };
-        let (out, c) = encode_checked(px, reference, self.ctx.as_ref(), self.w, self.h, self.ch, &self.opt);
+        let (rows, top) = if key {
+            (px, 0)
+        } else {
+            self.prev.extend_from_slice(px);
+            (&self.prev[..], self.h)
+        };
+        let (out, c) = encode_checked_rows(rows, top, self.ctx.as_ref(), self.w, self.h, self.ch, &self.opt);
         self.ctx = Some(c);
         self.since_key = if key { 1 } else { self.since_key + 1 };
         self.prev.clear();
@@ -131,7 +138,7 @@ impl SeqEncoder {
 
     fn flush(&mut self) {
         let rows = self.pending.len() / (self.s.w * self.s.ch);
-        self.coded.push(encode_checked(&self.pending, None, None, self.s.w, rows, self.s.ch, &self.s.opt).0);
+        self.coded.push(encode_checked_rows(&self.pending, 0, None, self.s.w, rows, self.s.ch, &self.s.opt).0);
         self.pending.clear();
     }
 
@@ -503,8 +510,8 @@ impl<'a> SeqDecoder<'a> {
         }
         let (a, b) = self.ix.ranges[self.pos];
         let f = &self.data[a..b];
-        let reference = if needs_reference(f) { self.cur.as_ref().map(|p| &p.data[..]) } else { None };
-        let (img, c) = decode_frame_ctx(f, reference, self.ctx.as_ref(), self.threads)?;
+        let prev = self.cur.take().map(|p| p.data).filter(|_| needs_reference(f)); // else freed before decoding
+        let (img, c) = decode_next(f, prev, self.ctx.as_ref(), self.threads)?;
         self.cur = Some(img);
         self.ctx = Some(c);
         self.pos += 1;

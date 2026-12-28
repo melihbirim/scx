@@ -529,8 +529,9 @@ pub struct FlatTables {
 }
 
 impl FlatTables {
-    pub fn new(tables: &[Table], scale: u32) -> Result<Self, String> {
-        let mut ft = FlatTables { scale, slots: vec![0u32; tables.len() << scale] };
+    /// Checks all tables and holds the first `used`: a gray image's stream refers to the tables of one channel.
+    pub fn new(tables: &[Table], scale: u32, used: usize) -> Result<Self, String> {
+        let mut ft = FlatTables { scale, slots: vec![0u32; used << scale] };
         for (ti, t) in tables.iter().enumerate() {
             if t.is_empty() {
                 continue; // never referenced by a valid stream; zeros decode as symbol 0, freq 0
@@ -538,7 +539,9 @@ impl FlatTables {
             if t.scale != scale || t.freq.len() > 256 {
                 return Err("flat table precision mismatch".into());
             }
-            ft.set(ti, t);
+            if ti < used {
+                ft.set(ti, t);
+            }
         }
         Ok(ft)
     }
