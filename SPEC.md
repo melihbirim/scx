@@ -1,6 +1,6 @@
 # SCX file format
 
-This document is enough to write a decoder. It covers every file that SCX 0.1.0 to 0.5.1 writes, except for a
+This document is enough to write a decoder. It covers every file that SCX 0.1.0 to 0.6.0 writes, except for a
 mistake of versions before 0.3.1 (section 7).
 
 - `spec/decode.py` is a small decoder that follows this text. It is slow and needs only Python's standard library.
@@ -590,4 +590,4 @@ L is 0, so symbol 0 of S is a literal with bitlen(2 − 0 − 1) = 1 bit from RA
 | `archive.scxq` | `SCXA`, three `SCH1` groups of 3, 3 and 2 frames |
 | `group_desktop.scxq` | `SCXG`, an `SCH1` block of 8 frames with every kind of token, then an `SCX7` block of one frame |
 
-They were written by SCX 0.5.1, `archive.scxq` by the version after it. Encoders may write other bytes for the same pixels. Tests check that the released decoder and `spec/decode.py` both read them.
+They were written by SCX 0.5.1, `archive.scxq` by 0.6.0. Encoders may write other bytes for the same pixels. Tests check that the released decoder and `spec/decode.py` both read them.

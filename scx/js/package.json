@@ -1,6 +1,6 @@
 {
   "name": "scx-codec",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Fast lossless WebP encoder and SCX screenshot codec in WebAssembly, for browsers and Node",
   "type": "module",
   "main": "./scx.js",
