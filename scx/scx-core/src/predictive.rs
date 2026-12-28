@@ -812,6 +812,7 @@ impl<'a> Seeker<'a> {
         })
     }
     /// Bytes held besides the block: the frame and the logs.
+    #[cfg(feature = "seek-experiments")]
     pub(super) fn held(&self) -> usize {
         self.p.len() + self.logs.iter().map(|l| l.px.len() + 12 * l.spans.len()).sum::<usize>()
     }
