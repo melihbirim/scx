@@ -123,10 +123,11 @@ jobs:
       - name: Fuzz
         working-directory: scx/fuzz
         run: |
-          mkdir -p corpus/decode corpus/roundtrip corpus/seq
+          mkdir -p corpus/decode corpus/roundtrip corpus/seq corpus/packet
           cargo +nightly fuzz run -O decode corpus/decode seeds regress -- -max_total_time=60 -rss_limit_mb=2048
           cargo +nightly fuzz run -O roundtrip corpus/roundtrip -- -max_total_time=60 -rss_limit_mb=2048 -max_len=4096
           cargo +nightly fuzz run -O seq corpus/seq seeds_seq -- -max_total_time=60 -rss_limit_mb=2048 -max_len=65536
+          cargo +nightly fuzz run -O packet corpus/packet seeds_packet -- -max_total_time=60 -rss_limit_mb=2048 -max_len=16384
       - name: Keep crashing inputs
         if: failure()
         uses: actions/upload-artifact@v7
