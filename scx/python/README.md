@@ -55,6 +55,8 @@ For finished runs, `group=60` codes up to 60 frames together. ~40 KB per 1080p f
 than one WebP per screenshot. The group's pixels stay in memory (60 frames of 1080p: 373 MB), here
 (1.1 to 2.2x that, up to 10x with full-screen photos) and in the reader. With a path, the groups are coded
 at the end, from the `.part` file: 1.2–3.5x the time of `SequenceWriter(group=60)` without one.
+`reader[i]` decodes a group only up to frame `i`: 17.5 ms and 24 MB at the median on OSWorld, where the
+whole group took 40.4 ms and 121 MB.
 Versions up to 0.4.1 stop with an error on most of these files.
 
 ```python

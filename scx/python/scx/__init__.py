@@ -443,8 +443,10 @@ def encode_rgb_batch(frames, *, group=60, level=5, threads=1, photo=True) -> byt
 class SequenceReader:
     """Frames of an SCXQ sequence (bytes or a file path). r[k] decodes frame k (from the nearest
     key frame, or on from the last frame read when that is closer); iterating decodes in order.
-    A file written with group=N decodes a whole group at once and keeps it. Frames are returned as
-    new arrays. max_pixels limits what is decoded at once: a frame, or a group."""
+    A file written with group=N: r[k] decodes the frames of the group before k once, and keeps one
+    frame and what each later frame changed in it, so reading other frames of the group afterwards
+    is cheap (groups of screenshots with few colours are decoded whole and kept). Frames are returned
+    as new arrays. max_pixels limits what is decoded at once: a frame, or a group."""
 
     def __init__(self, source: Union[bytes, bytearray, memoryview, str, os.PathLike], threads: int = 1, max_pixels: Optional[int] = 1 << 28):
         self._lock, self._busy = threading.RLock(), False  # a decoder is for one thread at a time
