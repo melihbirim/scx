@@ -32,9 +32,10 @@ import os
 import shutil
 import struct
 import sys
+import tempfile
 import threading
 from pathlib import Path
-from typing import Iterator, NamedTuple, Optional, Union
+from typing import Iterable, Iterator, NamedTuple, Optional, Union
 
 import numpy as np
 
@@ -67,6 +68,7 @@ def _load() -> C.CDLL:
         "scx_seq_encoder_add": (C.c_int, [C.c_void_p, u8p, C.c_size_t]),
         "scx_seq_encoder_finish": (C.c_int, [C.c_void_p, u8pp, szp]),
         "scx_seq_encoder_finish_archive": (C.c_int, [C.c_void_p, u8pp, szp]),
+        "scx_seq_encoder_take_group": (C.c_int, [C.c_void_p, u8pp, szp]),
         "scx_seq_encoder_free": (None, [C.c_void_p]),
         "scx_seq_decoder_new": (C.c_int, [u8p, C.c_size_t, C.c_uint32, C.POINTER(C.c_void_p), u32p, u32p, u32p, u32p]),
         "scx_seq_decoder_next": (C.c_int, [C.c_void_p, cu8pp, szp]),
@@ -220,7 +222,7 @@ def _contents(f, size: Optional[int] = None) -> Union[bytes, mmap.mmap]:
     memory, and the system can take that back."""
     n = os.fstat(f.fileno()).st_size
     n = n if size is None else min(n, size)
-    if n >= _MAP_FROM and os.name == "posix":  # Windows would not let anyone replace the file until it is closed
+    if n >= _MAP_FROM:
         try:
             return mmap.mmap(f.fileno(), n, access=mmap.ACCESS_READ)
         except (OSError, ValueError):
@@ -298,7 +300,7 @@ def _decoded(coded: list) -> Iterator[np.ndarray]:
             yield from r
 
 
-def _write_file(path: str, parts: list, tmp: str) -> None:
+def _write_file(path: str, parts: Iterable, tmp: str) -> None:
     """path holds all of the parts, or on an error what it held before."""
     try:
         with open(tmp, "wb") as f:
@@ -405,6 +407,9 @@ class SequenceWriter:
         self._ends: list = []
         self._broken = False  # the encoder has seen a frame that is not in the .part file
         self._keep = False  # close() leaves the .part file
+        self._folder = None  # set: groups go to a temporary file there as they are coded, and _pieces() gives the file
+        self._stored = None  # that file, and the size of each group in it
+        self._sizes: list = []
         self._done = False
         if key_interval < 1:
             raise ValueError("key_interval must be >= 1")
@@ -432,6 +437,8 @@ class SequenceWriter:
                 new, every = (_lib.scx_seq_encoder_new_grouped, self.group) if self.group else (_lib.scx_seq_encoder_new, self.key_interval)
                 _check(new(w, h, ch, every, C.byref(self._opt), C.byref(self._enc)))
             _check(_lib.scx_seq_encoder_add(self._enc, _ptr(a), stride))
+            if self._folder is not None:
+                self._store_group()
         if self.shape is None:
             self.shape = np.shape(img)
         self.frames = len(self._ends) or self.frames + 1
@@ -462,6 +469,30 @@ class SequenceWriter:
         self._ends.append(end + len(rec))
         self._broken = False
 
+    def _store_group(self) -> None:
+        """Move the group that the last frame completed, if it did, to the temporary file."""
+        out, n = C.POINTER(C.c_uint8)(), C.c_size_t()
+        _check(_lib.scx_seq_encoder_take_group(self._enc, C.byref(out), C.byref(n)))
+        if out:
+            block = _take(out, n.value)
+            if self._stored is None:
+                self._stored = tempfile.TemporaryFile(dir=self._folder)
+            self._stored.write(block)
+            self._sizes.append(len(block))
+
+    def _pieces(self) -> Iterator[bytes]:
+        """The file, one group in memory at a time. scx.h says how it is put together."""
+        rest = self.finish()
+        at, header = (0, 48) if self.recoverable else (16 + 4 * -(-self.frames // int.from_bytes(rest[8:12], "little")), 0)
+        yield rest[:at]
+        if self._stored is not None:
+            self._stored.seek(0)
+        for n in self._sizes:
+            yield rest[at:at + header]
+            at += header
+            yield self._stored.read(n)
+        yield rest[at:]
+
     def finish(self) -> bytes:
         """The file. When writing it to path fails, the frames stay in the .part file and finish()
         can be called again. Leaving a with block writes the same file without holding it in memory."""
@@ -485,15 +516,17 @@ class SequenceWriter:
         coded, _ = _part_frames(_contents(self._part, self._ends[-1]))
         if len(coded) != len(self._ends):
             raise ScxError(f"{self._part.name} was changed: {len(coded)} of {len(self._ends)} frames are left")
+        tmp = self._part.name[:-4] + "tmp"
         if self.group:
             with SequenceWriter(group=self.group, recoverable=self.recoverable, **self._args) as g:
+                g._folder = os.path.dirname(self._target)
                 for frame in _decoded(coded):
                     g.add(frame)
-                parts = [g.finish()]
+                _write_file(self._target, g._pieces(), tmp)
         else:
-            parts = _parts(coded, self.key_interval)
-        _write_file(self._target, parts, self._part.name[:-4] + "tmp")
-        data = b"".join(parts) if wanted else None
+            _write_file(self._target, _parts(coded, self.key_interval), tmp)
+        data = Path(self._target).read_bytes() if wanted else None
+        del coded  # Windows does not remove a file that is mapped
         self._keep = False
         self._close()
         return data
@@ -510,6 +543,8 @@ class SequenceWriter:
             _lib.scx_seq_encoder_free(old)
         if self._live is not None:
             self._live.close()
+        if self._stored is not None:
+            self._stored.close()  # and it is gone
         if self._part is not None:
             self._part.close()
             if not self._keep:
@@ -564,8 +599,8 @@ class SequenceReader:
     as new arrays. max_pixels limits what is decoded at once: a frame, or a group.
     missing lists the frames that an archive made by recover_archive() lacks, as ranges. They count in len(r), and
     reading one raises ScxError.
-    A file of 64 MB or more is read from disk as needed (not on Windows): it may be replaced or deleted while the reader
-    is open, but a program that shortens it or writes into it breaks the reader."""
+    A file of 64 MB or more is read from disk as needed: it may be replaced or deleted while the reader is open (on
+    Windows only after close()), but a program that shortens it or writes into it breaks the reader."""
 
     def __init__(self, source: Union[bytes, bytearray, memoryview, str, os.PathLike], threads: int = 1, max_pixels: Optional[int] = 1 << 28):
         self._lock, self._busy = threading.RLock(), False  # a decoder is for one thread at a time

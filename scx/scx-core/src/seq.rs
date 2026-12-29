@@ -18,7 +18,7 @@
 //! The same blocks can be written as an archive whose groups can be recovered one by one: format SCXA, see
 //! `archive`.
 
-use crate::{archive, decode_frame_ctx, decode_next, encode_checked_rows, info, needs_reference, FrameCtx, Image, Options};
+use crate::{archive, bits::hash32, decode_frame_ctx, decode_next, encode_checked_rows, info, needs_reference, FrameCtx, Image, Options};
 
 const SEQ_MAGIC: &[u8; 4] = b"SCXQ";
 const GROUP_MAGIC: &[u8; 4] = b"SCXG";
@@ -86,6 +86,8 @@ impl StreamEncoder {
 pub struct SeqEncoder {
     s: StreamEncoder,
     coded: Vec<Vec<u8>>,
+    /// length and hash of the blocks that `take_group` gave away; they come before those in `coded`
+    taken: Vec<(usize, u32)>,
     n: usize,
     /// frames per block; 0 = each frame coded on its own (SCXQ)
     group: usize,
@@ -95,7 +97,7 @@ pub struct SeqEncoder {
 impl SeqEncoder {
     /// Frames are `w*h*channels` bytes, packed. `key_interval` = 1 codes every frame alone.
     pub fn new(w: usize, h: usize, channels: usize, key_interval: usize, opt: &Options) -> Result<SeqEncoder, String> {
-        Ok(SeqEncoder { s: StreamEncoder::new(w, h, channels, key_interval, opt)?, coded: Vec::new(), n: 0, group: 0, pending: Vec::new() })
+        Ok(SeqEncoder { s: StreamEncoder::new(w, h, channels, key_interval, opt)?, coded: Vec::new(), taken: Vec::new(), n: 0, group: 0, pending: Vec::new() })
     }
 
     /// Group mode: blocks of `group` frames (fewer when that many do not fit in one block).
@@ -178,6 +180,19 @@ impl SeqEncoder {
         self.n == 0
     }
 
+    /// Group mode: the next coded group, for a caller that stores it; after each `add` there is at most one. `finish`
+    /// and `finish_archive` then return the file without the bytes of these groups. They belong, one after the
+    /// other, behind the header of an SCXG file (16 bytes and 4 for each group); in an archive each belongs
+    /// behind its own 48-byte header, and those of the groups taken come first.
+    pub fn take_group(&mut self) -> Option<Vec<u8>> {
+        if self.group == 0 || self.coded.is_empty() {
+            return None;
+        }
+        let block = self.coded.remove(0);
+        self.taken.push((block.len(), hash32(&block)));
+        Some(block)
+    }
+
     /// Code what is left of a group.
     fn flush_rest(&mut self) {
         self.pending.truncate(self.n % self.group.max(1) * self.s.w * self.s.h * self.s.ch);
@@ -193,21 +208,22 @@ impl SeqEncoder {
             return Err("an archive needs group mode".into());
         }
         self.flush_rest();
-        archive::write(&self.coded, self.n, self.group, (self.s.w, self.s.h, self.s.ch))
+        archive::write(&self.taken, &self.coded, self.n, self.group, (self.s.w, self.s.h, self.s.ch))
     }
 
     /// The SCXQ file (group mode: SCXG).
     pub fn finish(mut self) -> Vec<u8> {
         self.flush_rest();
-        let mut out = Vec::with_capacity(16 + 4 * self.coded.len() + self.coded.iter().map(|c| c.len()).sum::<usize>());
+        let blocks = self.taken.len() + self.coded.len();
+        let mut out = Vec::with_capacity(16 + 4 * blocks + self.coded.iter().map(|c| c.len()).sum::<usize>());
         out.extend_from_slice(if self.group > 0 { GROUP_MAGIC } else { SEQ_MAGIC });
         out.extend_from_slice(&(self.n as u32).to_le_bytes());
         out.extend_from_slice(&(if self.group > 0 { self.group } else { self.s.key } as u32).to_le_bytes());
         if self.group > 0 {
             out.extend_from_slice(&(self.s.h as u32).to_le_bytes());
         }
-        for c in &self.coded {
-            out.extend_from_slice(&(c.len() as u32).to_le_bytes());
+        for n in self.taken.iter().map(|t| t.0).chain(self.coded.iter().map(|c| c.len())) {
+            out.extend_from_slice(&(n as u32).to_le_bytes());
         }
         for c in self.coded {
             out.extend_from_slice(&c); // and c is freed

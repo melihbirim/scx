@@ -125,13 +125,16 @@ impl Header {
     }
 }
 
-/// Groups with their headers, and an index. `like` has what the headers share.
+/// Groups with their headers, and an index. `like` has what the headers share. A payload can be empty when the
+/// caller puts it in later: the headers and the index say where it belongs.
 fn assemble<'a>(like: Header, groups: impl Iterator<Item = (Header, &'a [u8])> + Clone) -> Result<Vec<u8>, String> {
     let bytes: usize = groups.clone().map(|(_, p)| HEADER + ENTRY + p.len()).sum();
     let mut out = Vec::with_capacity(bytes + HEADER + 4);
     let mut index = Vec::new();
+    let mut at = 0u64;
     for (h, payload) in groups {
-        index.extend_from_slice(&(out.len() as u64).to_le_bytes());
+        index.extend_from_slice(&at.to_le_bytes());
+        at += HEADER as u64 + h.len as u64;
         let h = h.write();
         index.extend_from_slice(&h[4..44]);
         out.extend_from_slice(&h);
@@ -146,15 +149,17 @@ fn assemble<'a>(like: Header, groups: impl Iterator<Item = (Header, &'a [u8])> +
     Ok(out)
 }
 
-/// An archive of `blocks`, each with `group` frames of the `total`, the last one with what is left.
-pub(crate) fn write(blocks: &[Vec<u8>], total: usize, group: usize, (w, h, ch): (usize, usize, usize)) -> Result<Vec<u8>, String> {
-    let archive = hash32(blocks.first().map_or(&[], |b| &b[..]));
+/// An archive of the blocks `taken` (length and hash; their bytes are left out) and then `blocks`, each with `group`
+/// frames of the `total`, the last one with what is left.
+pub(crate) fn write(taken: &[(usize, u32)], blocks: &[Vec<u8>], total: usize, group: usize, (w, h, ch): (usize, usize, usize)) -> Result<Vec<u8>, String> {
+    let all: Vec<(usize, u32, &[u8])> = taken.iter().map(|&(n, sum)| (n, sum, &[][..])).chain(blocks.iter().map(|b| (b.len(), hash32(b), &b[..]))).collect();
+    let archive = all.first().map_or(hash32(&[]), |b| b.1);
     let like = Header { index: false, channels: ch as u32, archive, number: 0, first_frame: 0, frames: 0, total_frames: total as u32, width: w as u32, height: h as u32, len: 0, sum: 0 };
-    let mut groups = Vec::with_capacity(blocks.len());
-    for (k, b) in blocks.iter().enumerate() {
-        let len = u32::try_from(b.len()).map_err(|_| "a group is over 4 GB")?;
-        let h = Header { number: k as u32, first_frame: (k * group) as u32, frames: group.min(total - k * group) as u32, len, sum: hash32(b), ..like };
-        groups.push((h, &b[..]));
+    let mut groups = Vec::with_capacity(all.len());
+    for (k, (len, sum, bytes)) in all.into_iter().enumerate() {
+        let len = u32::try_from(len).map_err(|_| "a group is over 4 GB")?;
+        let h = Header { number: k as u32, first_frame: (k * group) as u32, frames: group.min(total - k * group) as u32, len, sum, ..like };
+        groups.push((h, bytes));
     }
     assemble(like, groups.into_iter())
 }

@@ -101,6 +101,38 @@ fn checked(data: &[u8], want: &[Vec<u8>]) -> (Vec<u32>, Recovery) {
     (r.groups.iter().map(|g| g.header.number).collect(), r)
 }
 
+/// Groups stored by the caller as they are coded give the same files.
+#[test]
+fn groups_can_be_taken_as_they_are_coded() {
+    for (n, group) in [(1, 3), (3, 3), (7, 3), (9, 3), (5, 1)] {
+        let f = frames(n, DIMS, 0);
+        for archive in [false, true] {
+            let mut e = SeqEncoder::grouped(DIMS.0, DIMS.1, DIMS.2, group, &Options::level(5)).unwrap();
+            let mut taken = Vec::new();
+            for f in &f {
+                e.add(f).unwrap();
+                taken.extend(e.take_group());
+                assert!(e.take_group().is_none());
+            }
+            assert_eq!(taken.len(), n / group);
+            let whole = encoder(&f, DIMS, group);
+            let (rest, want) = if archive { (e.finish_archive().unwrap(), whole.finish_archive().unwrap()) } else { (e.finish(), whole.finish()) };
+            let (mut at, step) = if archive { (0, HEADER) } else { (16 + 4 * n.div_ceil(group), 0) };
+            let mut file = rest[..at].to_vec();
+            for block in &taken {
+                file.extend_from_slice(&rest[at..at + step]);
+                file.extend_from_slice(block);
+                at += step;
+            }
+            file.extend_from_slice(&rest[at..]);
+            assert!(file == want, "{n} frames in groups of {group}, archive {archive}");
+        }
+    }
+    let mut e = SeqEncoder::new(DIMS.0, DIMS.1, DIMS.2, 60, &Options::level(5)).unwrap();
+    e.add(&frames(1, DIMS, 0)[0]).unwrap();
+    assert!(e.take_group().is_none());
+}
+
 fn refused(data: &[u8]) -> bool {
     SeqDecoder::new(data, 1).is_err()
 }

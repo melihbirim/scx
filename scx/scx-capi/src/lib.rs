@@ -368,6 +368,26 @@ pub unsafe extern "C" fn scx_seq_encoder_add(enc: *mut ScxSeqEncoder, px: *const
     })
 }
 
+/// Group mode: take the coded group out of the encoder when the last add completed one (else *out = NULL and
+/// *out_len = 0), to store it now and not keep it in memory. See scx.h for the file it belongs in.
+///
+/// # Safety
+/// `enc`, `out` and `out_len` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn scx_seq_encoder_take_group(enc: *mut ScxSeqEncoder, out: *mut *mut u8, out_len: *mut usize) -> i32 {
+    if enc.is_null() || out.is_null() || out_len.is_null() {
+        set_err("bad argument");
+        return SCX_ERR_ARG;
+    }
+    (*out, *out_len) = (std::ptr::null_mut(), 0);
+    guard(SCX_ERR_INTERNAL, || {
+        if let Some(block) = (*enc).enc.take_group() {
+            give(block, out, out_len);
+        }
+        Ok(SCX_OK)
+    })
+}
+
 /// Write the sequence file to *out / *out_len (free with scx_free) and free the encoder,
 /// whatever the result.
 ///
