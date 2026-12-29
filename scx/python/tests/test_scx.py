@@ -324,6 +324,8 @@ def test_large_files_are_not_read_whole():
                 for k in (8, 0, 3, 4, 7):
                     assert np.array_equal(r[k], frames[k]) and np.array_equal(scx.SequenceReader(path)[k], frames[k])
                 r.close()
+                if os.name != "posix":
+                    os.replace(again, path)  # Windows allows it from here on
                 # a map of the caller's own may be closed
                 with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
                     r = scx.SequenceReader(m)
