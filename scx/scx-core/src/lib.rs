@@ -2623,6 +2623,73 @@ mod tests {
         }
     }
 
+    /// A screen with a bar of text above a photo: soft light, sharp edges, fine grain (how much depends on
+    /// `seed`) and a few specks of any size. The specks give the photo tables a long tail of rare symbols, as real
+    /// photos do. Opaque. Integers only, so every platform tests the same pixels.
+    fn photo_screen(w: usize, h: usize, ch: usize, seed: usize) -> Vec<u8> {
+        let hash = |x: usize, y: usize, what: usize| {
+            let h = ((x << 40 ^ y << 20 ^ what << 12 ^ seed) as u64).wrapping_mul(0xff51_afd7_ed55_8ccd);
+            ((h ^ (h >> 33)).wrapping_mul(0xc4ce_b9fe_1a85_ec53) >> 33) as i32
+        };
+        // random values 2^log2 pixels apart, blended in between
+        let soft = |x: usize, y: usize, what: usize, log2: usize| {
+            let (gx, gy, m) = (x >> log2, y >> log2, 1i32 << log2);
+            let (fx, fy) = (x as i32 & (m - 1), y as i32 & (m - 1));
+            let v = |i, j| hash(gx + i, gy + j, what) & 255;
+            ((v(0, 0) * (m - fx) + v(1, 0) * fx) * (m - fy) + (v(0, 1) * (m - fx) + v(1, 1) * fx) * fy) >> (2 * log2)
+        };
+        let grain = |x, y, what| (hash(x, y, what) % 1000 < 50 + (seed * 37 % 900) as i32) as i32;
+        let speck = |x, y, what| if hash(x, y, what) % 4000 == 0 { (hash(x, y, what + 1) % 31 - 15) << (hash(x, y, what + 2) % 5) } else { 0 };
+        let mut px = Vec::with_capacity(w * h * ch);
+        for y in 0..h {
+            for x in 0..w {
+                let mut p = [if (x / 6 + y / 9) % 5 == 0 { 30 } else { 230 }; 4];
+                if y >= h / 12 {
+                    let edge = if soft(x, y, 2, 6) > 150 { 60 } else { 0 };
+                    let light = 60 + soft(x, y, 0, 8) / 8 + soft(x, y, 1, 5) / 16 + edge + grain(x, y, 3) + speck(x, y, 4);
+                    for (c, v) in p.iter_mut().enumerate() {
+                        *v = (light + soft(x, y, 10 * c + 10, 7) / 16 + grain(x, y, 10 * c + 11) + speck(x, y, 10 * c + 12)).clamp(0, 255) as u8;
+                    }
+                }
+                if ch % 2 == 0 {
+                    p[ch - 1] = 255;
+                }
+                px.extend_from_slice(&p[..ch]);
+            }
+        }
+        px
+    }
+
+    /// Versions before 0.3.1 wrote a wrong photo table when its two top symbols were nearly tied: about 1 in 1,000
+    /// desktop screenshots. These seeds give such tables. `decode` repairs them and `encode_checked` codes such a frame
+    /// another way, so either alone would hide the bug; in tests `encode_checked` panics instead.
+    #[test]
+    fn photo_screens_of_real_size() {
+        let (w, h) = (1920, 1080);
+        let opt = Options { threads: 4, ..Options::default() };
+        for ch in [1, 3, 4] {
+            let frames = par_map(3, 3, |k| photo_screen(w, h, ch, [27, 231, 548][k]));
+            rans::NEAR_TIES.set(0);
+            for (k, f) in frames.iter().enumerate() {
+                let (out, _) = encode_checked(f, None, None, w, h, ch, &opt);
+                assert!(decode(&out).unwrap().data == *f, "channels {ch} image {k}");
+            }
+            // when the encoder changes: look for seeds that give such tables again
+            assert!(rans::NEAR_TIES.get() > 0, "channels {ch}: no table with nearly tied top symbols, this test needs other seeds");
+            // each frame against the one before it, and all in one group
+            let mut group = seq::SeqEncoder::grouped(w, h, ch, frames.len(), &opt).unwrap();
+            frames.iter().for_each(|f| { group.add(f).unwrap(); });
+            for data in [seq::encode_sequence(&frames.iter().map(|f| &f[..]).collect::<Vec<_>>(), w, h, ch, 60, &opt), group.finish()] {
+                let mut n = 0;
+                seq::decode_sequence(&data, 4, |k, img| {
+                    assert!(img.data == frames[k], "channels {ch} frame {k}");
+                    n += 1;
+                }).unwrap();
+                assert_eq!(n, frames.len());
+            }
+        }
+    }
+
     /// `encode_checked` compares while it decodes: a wrong pixel anywhere, from any coder, must fail.
     #[test]
     fn the_check_sees_every_wrong_pixel() {

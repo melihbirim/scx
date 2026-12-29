@@ -151,6 +151,8 @@ impl Table {
         // nearly tied, it is not the most frequent one.
         let rest = nz.iter().find(|&&s| dequant(quant_floor(self.freq[s])) != self.freq[s]);
         let largest = *rest.unwrap_or_else(|| nz.iter().max_by(|&&a, &&b| self.freq[a].cmp(&self.freq[b]).then(b.cmp(&a))).unwrap());
+        #[cfg(test)]
+        NEAR_TIES.set(NEAR_TIES.get() + nz.iter().any(|&s| self.freq[s] > self.freq[largest]) as usize);
         put_varint(out, largest as u64);
         let mut prev: i64 = -1;
         for &s in &nz {
@@ -313,6 +315,12 @@ impl<'a> Decoder<'a> {
         }
         s
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tables written on this thread whose remainder is not with the most frequent symbol (see `Table::write`).
+    pub static NEAR_TIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
