@@ -1,7 +1,9 @@
 """Run: python -m pytest tests (or python tests/test_scx.py)."""
 import gc
 import itertools
+import mmap
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -294,6 +296,45 @@ def test_a_failed_write_loses_nothing():
             w.finish()
             with scx.SequenceReader(path) as r:
                 assert len(r) == 8 and all(np.array_equal(a, b) for a, b in zip(r, frames[:1] + frames[2:]))
+
+
+def test_large_files_are_not_read_whole():
+    """From scx._MAP_FROM bytes on, files are mapped. The results are the same."""
+    frames = [ui(t=t) for t in range(9)]
+    old = scx._MAP_FROM
+    try:
+        for args in ({}, {"group": 4}, {"group": 4, "recoverable": True}):
+            want = scx.SequenceWriter(key_interval=4, **args)
+            for f in frames:
+                want.add(f)
+            want = want.finish()
+            with tempfile.TemporaryDirectory() as d:
+                path, again = os.path.join(d, "run.scxq"), os.path.join(d, "again.scxq")
+                scx._MAP_FROM = 1
+                with scx.SequenceWriter(path, key_interval=4, **args) as w:
+                    for f in frames:
+                        w.add(f)
+                    shutil.copy(path + ".part", again + ".part")
+                assert open(path, "rb").read() == want and os.listdir(d).count("run.scxq.part") == 0
+                assert scx.recover(again + ".part", again) == 9
+                r = scx.SequenceReader(path)
+                assert isinstance(r._data, mmap.mmap) or os.name != "posix"
+                os.replace(again, path)  # the open file is still the old one
+                for k in (8, 0, 3, 4, 7):
+                    assert np.array_equal(r[k], frames[k]) and np.array_equal(scx.SequenceReader(path)[k], frames[k])
+                r.close()
+                # a map of the caller's own may be closed
+                with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+                    r = scx.SequenceReader(m)
+                assert np.array_equal(r[5], frames[5])
+                # a damaged key interval in a .part file costs no frame
+                part = bytearray(open(again + ".part", "rb").read())
+                part[4:8] = b"\0\0\0\0"
+                open(again + ".part", "wb").write(part)
+                assert scx.recover(again + ".part", again) == 9
+                scx._MAP_FROM = old
+    finally:
+        scx._MAP_FROM = old
 
 
 def test_threads_share_one_object():

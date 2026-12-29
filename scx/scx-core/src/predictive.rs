@@ -472,8 +472,9 @@ fn encode_pixels(p: impl Pixels, w: usize, height: usize, rows: usize) -> Option
     if few_colours(p, w * rows) {
         return None;
     }
+    let n = w * height;
     let mut out = Write {
-        syms: Vec::new(),
+        syms: Vec::with_capacity((LIMIT + 5).min(4 * n)), // it never grows, see decode_body
         counts: vec![[0; 64]; NT],
         bits: BitWriter::default(),
     };
@@ -481,7 +482,6 @@ fn encode_pixels(p: impl Pixels, w: usize, height: usize, rows: usize) -> Option
     let mut index = vec![[0; 4]; 1 << 17];
     let far = far();
     let mut st = Stats::default();
-    let n = w * height;
     let mut i = 0;
     let mut last = 0;
     while i < n {

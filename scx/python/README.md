@@ -51,6 +51,9 @@ scx.recover("run.scxq.part", "run.scxq")          # number of frames saved
 
 Then delete the `.part` file. While it is there, the next run writes `run.scxq.2.part`.
 
+Memory does not grow with the run: 108 MB to write 134 frames of 1080p, and 108 MB to write 1,005. Reading them: 74 and 59 MB.
+(`finish()` returns the file's bytes, so it holds the file. Leaving the block does not.)
+
 For finished runs, `group=60` codes up to 60 frames together. ~40 KB per 1080p frame: 7x smaller
 than one WebP per screenshot. The group's pixels stay in memory (60 frames of 1080p: 373 MB), here
 (1.1 to 2.2x that, up to 10x with full-screen photos) and in the reader. With a path, the groups are coded

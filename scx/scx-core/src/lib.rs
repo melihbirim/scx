@@ -27,8 +27,10 @@ mod predictive;
 pub mod rans;
 pub mod seq;
 
+use std::borrow::Cow;
+
 use bits::{hash32, hybrid_decode, hybrid_encode, hybrid_extra_bits, BitReader, BitWriter, ByteReader};
-use photo::{TileRect, PH_ALPHA, PH_TABLES};
+use photo::{TileRect, PH_ALPHA, PH_CTX, PH_TABLES};
 use rans::{pick_scale, Decoder, Encoder, Table};
 
 const MAGIC: &[u8; 4] = b"SCX7";
@@ -428,6 +430,8 @@ const NONE: u32 = u32::MAX;
 
 /// Hash chains for the whole image, built band-parallel, stored compactly: one entry (pos, prev) per
 /// chained position in raster order, prev = index of the latest earlier entry with the same 4-pixel hash.
+/// The chained positions are marked first, one bit each, so the entries (the most memory an encoder
+/// needs) are allocated once, at their exact size.
 /// Windows that are one colour, or equal to the window one row up, are not chained (left/up cover them).
 /// `stack` (distance to the same pixel one frame up, 0 = not a stack): photo pixels are chained too,
 /// as later frames copy from them, and windows unchanged from the frame above are not (`lz_band`
@@ -438,14 +442,12 @@ fn build_links<const PW: usize>(rgb: &[u8], step: usize, mask: &Mask, n: usize, 
     let nbands = ranges.len();
     let pw = PW;
     let lim = n.saturating_sub(3); // hash4 needs 4 pixels
-    // pass 1: local chains (prev = local entry index); heads and first occurrence per bucket
-    // each band returns its entries, its used heads (bucket, entry) and its first entry per bucket
-    let res: Vec<(Vec<(u32, u32)>, Vec<(u32, u32)>, Vec<(u32, u32)>)> = par_map(nbands, threads, |b| {
-        let p0 = (ranges[b].0 * w).min(lim);
+    let from = |b: usize| (ranges[b].0 * w).min(lim);
+    // pass 1: mark each band's chained positions
+    let marks: Vec<Vec<u64>> = par_map(nbands, threads, |b| {
+        let p0 = from(b);
         let p1 = (ranges[b].1 * w).min(lim);
-        let mut head = vec![NONE; 1 << HASH_BITS];
-        let mut first = Vec::new();
-        let mut ent: Vec<(u32, u32)> = Vec::new();
+        let mut marks = vec![0u64; (p1 - p0).div_ceil(64)];
         // dif[x] != 0: pixel x of this row differs from the pixel above; padded so windows read past the row
         let mut dif = vec![1u8; w + 16];
         let mut p = p0;
@@ -495,40 +497,71 @@ fn build_links<const PW: usize>(rgb: &[u8], step: usize, mask: &Mask, n: usize, 
                     continue;
                 }
                 if !(key::<PW>(rgb, q) == key::<PW>(rgb, q + 3) && key::<PW>(rgb, q) == key::<PW>(rgb, q + 1)) {
-                    let hh = hash4::<PW>(rgb, q);
-                    let hd = head[hh];
-                    if hd == NONE {
-                        first.push((ent.len() as u32, hh as u32));
-                    }
-                    head[hh] = ent.len() as u32;
-                    ent.push((q as u32, hd));
+                    marks[(q - p0) >> 6] |= 1 << ((q - p0) & 63);
                 }
                 x += 1;
             }
             p = row_end;
         }
-        // heads as a sparse list: a dense 2^HASH_BITS array per band would dominate memory
-        // (sequential scan: random lookups per used bucket cost more than reading the whole array)
-        let heads: Vec<(u32, u32)> = head.iter().enumerate().filter(|(_, &hd)| hd != NONE).map(|(hh, &hd)| (hh as u32, hd)).collect();
-        (ent, heads, first)
+        marks
     });
-    // pass 2 (sequential): global indices; link each band's first occurrences to the heads above
-    let mut starts = Vec::with_capacity(nbands + 1);
-    let total: usize = res.iter().map(|r| r.0.len()).sum();
-    let mut ent = Vec::with_capacity(total);
-    let mut before = vec![NONE; 1 << HASH_BITS];
-    for (e, head, first) in &res {
-        let off = ent.len() as u32;
-        starts.push(ent.len());
-        ent.extend(e.iter().map(|&(p, pr)| (p, if pr == NONE { NONE } else { pr + off })));
-        for &(k, hh) in first {
-            ent[(off + k) as usize].1 = before[hh as usize];
+    let mut starts = vec![0];
+    for m in &marks {
+        starts.push(starts[starts.len() - 1] + m.iter().map(|x| x.count_ones() as usize).sum::<usize>());
+    }
+    let mut ent = vec![(0u32, 0u32); starts[nbands]];
+    // pass 2: write a band's entries. `head` has the latest entry of every bucket; `first` is called with
+    // each entry whose bucket had none.
+    let link = |b: usize, ent: &mut [(u32, u32)], head: &mut [u32], first: &mut dyn FnMut(u32, usize)| {
+        let mut k = 0;
+        for (i, &word) in marks[b].iter().enumerate() {
+            let mut left = word;
+            while left != 0 {
+                let q = from(b) + 64 * i + left.trailing_zeros() as usize;
+                left &= left - 1;
+                let hh = hash4::<PW>(rgb, q);
+                let at = (starts[b] + k) as u32;
+                if head[hh] == NONE {
+                    first(at, hh);
+                }
+                ent[k] = (q as u32, head[hh]);
+                head[hh] = at;
+                k += 1;
+            }
         }
-        for &(hh, hd) in head {
-            before[hh as usize] = hd + off;
+    };
+    let mut head = vec![NONE; 1 << HASH_BITS];
+    if threads.min(nbands) <= 1 {
+        for b in 0..nbands {
+            link(b, &mut ent[starts[b]..starts[b + 1]], &mut head, &mut |_, _| ());
+        }
+        return (ent, starts);
+    }
+    let mut rest = &mut ent[..];
+    let mut parts = Vec::with_capacity(nbands);
+    for b in 0..nbands {
+        let (part, r) = std::mem::take(&mut rest).split_at_mut(starts[b + 1] - starts[b]);
+        parts.push(std::sync::Mutex::new(part));
+        rest = r;
+    }
+    let ends: Vec<(Vec<(u32, u32)>, Vec<(u32, u32)>)> = par_map(nbands, threads, |b| {
+        let (mut head, mut first) = (vec![NONE; 1 << HASH_BITS], Vec::new());
+        link(b, &mut parts[b].lock().unwrap(), &mut head, &mut |e, hh| first.push((e, hh as u32)));
+        // heads as a sparse list: a dense 2^HASH_BITS array per band would take much memory
+        // (sequential scan: random lookups per used bucket cost more than reading the whole array)
+        let heads = head.iter().enumerate().filter(|(_, &hd)| hd != NONE).map(|(hh, &hd)| (hh as u32, hd)).collect();
+        (heads, first)
+    });
+    drop(parts);
+    // pass 3 (sequential): link each band's first entry of a bucket to the bands above
+    for (heads, first) in ends {
+        for (e, hh) in first {
+            ent[e as usize].1 = head[hh as usize];
+        }
+        for (hh, hd) in heads {
+            head[hh as usize] = hd;
         }
     }
-    starts.push(ent.len());
     (ent, starts)
 }
 
@@ -720,30 +753,25 @@ pub fn encode_frame_ctx(px: &[u8], reference: Option<&[u8]>, ctx: Option<&FrameC
 /// contexts, kept apart so that a difference between them shows. Returns the coded frame and both
 /// contexts for the next one. Panics if no setting gives a frame that decodes to `px`.
 pub fn encode_checked(px: &[u8], reference: Option<&[u8]>, ctx: Option<&(FrameCtx, FrameCtx)>, w: usize, h: usize, channels: usize, opt: &Options) -> (Vec<u8>, (FrameCtx, FrameCtx)) {
+    match reference {
+        None => encode_checked_rows(px, 0, None, w, h, channels, opt),
+        Some(r) => encode_checked_rows(&[r, px].concat(), h, ctx, w, h, channels, opt),
+    }
+}
+
+/// `encode_checked` of the last `h` rows of `rows`; the `top` rows before them (0 or h) are the reference.
+pub(crate) fn encode_checked_rows(rows: &[u8], top: usize, ctx: Option<&(FrameCtx, FrameCtx)>, w: usize, h: usize, channels: usize, opt: &Options) -> (Vec<u8>, (FrameCtx, FrameCtx)) {
+    assert!((1..=4).contains(&channels) && (top == 0 || top == h) && rows.len() == w * (top + h) * channels);
+    let px = &rows[top * w * channels..];
     let other = |l| Options { photo: false, threads: opt.threads, frame_rows: opt.frame_rows, ..Options::level(l) };
-    for (reference, opt) in [(reference, opt), (None, &other(0)), (None, &other(9))] {
-        let (out, _, enc) = encode_frame_ctx(px, reference, ctx.map(|c| &c.0), w, h, channels, opt);
-        // Decode and check every residual and every copied byte against
-        // the input. Failure falls through to the full stock verification.
-        // The fault-injection hook mutates a materialized output, so give
-        // an armed test the materializing path below.
-        if out.starts_with(predictive::MAGIC) && channels==3 &&
-            {
-                #[cfg(test)]
-                let inject = tests::SPOIL.get().is_some_and(|n| n > 0);
-                #[cfg(not(test))]
-                let inject = false;
-                !inject
-            } &&
-            predictive::verify(&out, px, w, h).is_ok() {
-            return (out, (enc, FrameCtx::default()));
-        }
-        let back = decode_frame_ctx(&out, reference, ctx.map(|c| &c.1), opt.threads.max(1));
+    for (rows, top, opt) in [(rows, top, opt), (px, 0, &other(0)), (px, 0, &other(9))] {
+        let (out, _, enc) = encode_body(rows, w, h, top, ctx.map(|c| &c.0), opt, channels);
+        let dec = check_rows(&out, rows, ctx.map(|c| &c.1), w, h, channels, opt.threads.max(1));
         #[cfg(test)]
-        let back = tests::spoil(back);
-        match back {
-            Ok((img, dec)) if (img.width, img.height, img.channels) == (w, h, channels) && img.data == px => return (out, (enc, dec)),
-            _ => {
+        let dec = tests::spoil(dec);
+        match dec {
+            Ok(dec) => return (out, (enc, dec)),
+            Err(_) => {
                 #[cfg(test)]
                 assert!(tests::SPOIL.get().is_some(), "the encoder wrote a frame that does not decode");
                 // not eprintln, which panics when nobody reads stderr
@@ -752,6 +780,20 @@ pub fn encode_checked(px: &[u8], reference: Option<&[u8]>, ctx: Option<&(FrameCt
         }
     }
     panic!("no setting codes this frame correctly");
+}
+
+/// Ok when `data` decodes to the last `h` rows of `rows` (see `encode_checked_rows`), with the decoder's context
+/// for the next frame. Every decoded pixel and every copy is compared with `rows` in place of being written: a
+/// copy is right when its source is, and that was compared before it.
+fn check_rows(data: &[u8], rows: &[u8], ctx: Option<&FrameCtx>, w: usize, h: usize, channels: usize, threads: usize) -> Result<FrameCtx, String> {
+    if info(data)? != (w, h, channels) {
+        return Err("coded with another size".into());
+    }
+    let (_, end, ctx) = decode_body(data, None, Some(rows), ctx, threads, true)?;
+    if end != data.len() {
+        return Err("trailing bytes after image".into());
+    }
+    Ok(ctx)
 }
 
 /// pw = bytes (channels) per pixel, 1..4. `rgb` holds `top` reference rows, then the h rows coded.
@@ -1065,7 +1107,7 @@ fn encode_body_prof(rgb: &[u8], w: usize, h: usize, top: usize, prev: Option<&Fr
     // upper bound (alone, a tile has its own tables and cannot copy from its neighbours), so a tile
     // leaves the photo coder only when that is a gain.
     let trial = opt.depth > 0;
-    let coded: Vec<Option<(Vec<u16>, [Vec<u8>; 3])>> = par_map(if fast { 0 } else { all_ph.len() }, opt.threads, |k| {
+    let coded: Vec<Option<(Vec<u8>, [Vec<u8>; 3])>> = par_map(if fast { 0 } else { all_ph.len() }, opt.threads, |k| {
         let r = &tl[all_ph[k]];
         let mut syms = Vec::new();
         let mut raw: [BitWriter; 3] = Default::default();
@@ -1075,7 +1117,8 @@ fn encode_body_prof(rgb: &[u8], w: usize, h: usize, top: usize, prev: Option<&Fr
             cnt[ts as usize] += 1;
         }
         let [a, b, c] = raw;
-        let raw = [a.finish(), b.finish(), c.finish()];
+        let mut raw = [a.finish(), b.finish(), c.finish()];
+        raw.iter_mut().for_each(Vec::shrink_to_fit); // kept until the file is put together
         if trial {
             // Two cheap tests spare most trials (thresholds measured, DESIGN.md "Coder choice per
             // tile"): the LZ coder did not win where the photo coder itself needs 6 bits a pixel or
@@ -1098,9 +1141,9 @@ fn encode_body_prof(rgb: &[u8], w: usize, h: usize, top: usize, prev: Option<&Fr
             *t += c as u64;
         }
         drop(tot);
-        Some((syms, raw))
+        Some((photo::pack(&mut syms, nch), raw))
     });
-    let mut ph_tiles: Vec<(Vec<u16>, [Vec<u8>; 3])> = Vec::with_capacity(coded.len());
+    let mut ph_tiles: Vec<(Vec<u8>, [Vec<u8>; 3])> = Vec::with_capacity(coded.len());
     if !fast {
         for (t, c) in std::mem::take(&mut all_ph).into_iter().zip(coded) {
             match c {
@@ -1112,6 +1155,17 @@ fn encode_body_prof(rgb: &[u8], w: usize, h: usize, top: usize, prev: Option<&Fr
             }
         }
     }
+    let ph_total = ph_total.into_inner().unwrap();
+    // photo tables use one fixed precision so the decoder can flatten them
+    let t_ph: Vec<Table> = ph_total.chunks_exact(PH_ALPHA).map(|c| Table::from_counts(c, PH_SCALE)).collect();
+    let ph_enc = rans::flat_enc(&t_ph, PH_ALPHA);
+    // coded before the LZ pass, each tile's symbols freed as soon as it is: they take up to 1.5x raw
+    let ph_syms: Vec<std::sync::Mutex<Vec<u8>>> = ph_tiles.iter_mut().map(|p| std::sync::Mutex::new(std::mem::take(&mut p.0))).collect();
+    let ph_bytes: Vec<Vec<u8>> = par_map(ph_syms.len(), opt.threads, |k| {
+        let r = &tl[all_ph[k]];
+        let syms = photo::unpack(&std::mem::take(&mut *ph_syms[k].lock().unwrap()), r.tw * r.th * nch, nch);
+        rans::MultiEncoder::<3>::default().encode_all_flat(&ph_enc, &syms)
+    });
     // the LZ pass skips photo tiles
     for &t in &all_ph {
         st.photo_tiles += 1;
@@ -1151,6 +1205,7 @@ fn encode_body_prof(rgb: &[u8], w: usize, h: usize, top: usize, prev: Option<&Fr
             _ => lz_band::<4>(rgb, step, &mask, &ent, cur, w, y0, y1, refd, stack, opt),
         }
     });
+    drop(ent);
     for b in &bands {
         st.literals += b.literals;
         st.matches += b.matches;
@@ -1263,12 +1318,8 @@ fn encode_body_prof(rgb: &[u8], w: usize, h: usize, top: usize, prev: Option<&Fr
     let t_dy = tabs.pop().unwrap();
     let t_d = tabs.pop().unwrap();
     let t_s = tabs;
-    let ph_total = ph_total.into_inner().unwrap();
-    let ph_counts: Vec<&[u64]> = ph_total.chunks_exact(PH_ALPHA).collect();
-    // photo tables use one fixed precision so the decoder can flatten them
-    let t_ph: Vec<Table> = ph_counts.iter().map(|c| Table::from_counts(c, PH_SCALE)).collect();
 
-    // 6. rANS streams (reverse order), per band
+    // 6. rANS streams (reverse order), per band; those of the photo tiles were made in step 3
     let band_bytes: Vec<[Vec<u8>; 4]> = par_map(nbands, opt.threads, |bi| {
         let b = &bands[bi];
         let mut e = Encoder::default();
@@ -1291,13 +1342,6 @@ fn encode_body_prof(rgb: &[u8], w: usize, h: usize, top: usize, prev: Option<&Fr
             e.put(&t_dx, s as usize);
         }
         [s_bytes, d_bytes, dy_bytes, e.finish()]
-    });
-    let ph_enc = rans::flat_enc(&t_ph, PH_ALPHA);
-    // each tile's symbols are freed as soon as it is coded (keeps peak memory near 2x raw)
-    let ph_syms: Vec<std::sync::Mutex<Vec<u16>>> = ph_tiles.iter_mut().map(|p| std::sync::Mutex::new(std::mem::take(&mut p.0))).collect();
-    let ph_bytes: Vec<Vec<u8>> = par_map(ph_syms.len(), opt.threads, |k| {
-        let syms = std::mem::take(&mut *ph_syms[k].lock().unwrap());
-        rans::MultiEncoder::<3>::default().encode_all_flat(&ph_enc, &syms)
     });
 
     lap("tables+rans");
@@ -1702,17 +1746,36 @@ fn decode_impl(data: &[u8], threads: usize, verify: bool) -> Result<Image, Strin
 }
 
 fn decode_impl_ref(data: &[u8], reference: Option<&[u8]>, ctx: Option<&FrameCtx>, threads: usize, verify: bool) -> Result<(Image, FrameCtx), String> {
-    let (img, end, c) = decode_body(data, reference, ctx, threads, verify)?;
+    decode_whole(data, reference.map(Cow::Borrowed), ctx, threads, verify)
+}
+
+/// `decode_frame_ctx` in the previous frame's buffer (empty = there is none): with a borrowed one, the frame, two
+/// buffers for decoding and the previous frame are in memory together. On an error the previous frame is gone.
+pub(crate) fn decode_next(data: &[u8], prev: Vec<u8>, ctx: Option<&FrameCtx>, threads: usize) -> Result<(Image, FrameCtx), String> {
+    decode_whole(data, Some(Cow::Owned(prev)), ctx, threads, true)
+}
+
+fn decode_whole(data: &[u8], reference: Option<Cow<[u8]>>, ctx: Option<&FrameCtx>, threads: usize, verify: bool) -> Result<(Image, FrameCtx), String> {
+    let (img, end, c) = decode_body(data, reference, None, ctx, threads, verify)?;
     if end != data.len() {
         return Err("trailing bytes after image".into());
     }
     Ok((img, c))
 }
 
-/// Decode the image; returns it and where the file ends.
-fn decode_body(data: &[u8], reference: Option<&[u8]>, ctx: Option<&FrameCtx>, threads: usize, verify: bool) -> Result<(Image, usize, FrameCtx), String> {
+/// Decode the image; returns it and where the file ends. With `check` (the reference rows, if the frame has a
+/// reference, then the frame's), the image is compared with that and not returned; see `check_rows`.
+fn decode_body(data: &[u8], reference: Option<Cow<[u8]>>, check: Option<&[u8]>, ctx: Option<&FrameCtx>, threads: usize, verify: bool) -> Result<(Image, usize, FrameCtx), String> {
     if data.starts_with(predictive::MAGIC) {
-        return Ok((predictive::decode(data, verify)?, data.len(), FrameCtx::default()));
+        let img = match check {
+            Some(px) => {
+                let (w, h, _) = predictive::dims(data)?;
+                predictive::verify(data, px, w, h)?;
+                Image { width: w, height: h, channels: 3, data: Vec::new() }
+            }
+            None => predictive::decode(data, verify)?,
+        };
+        return Ok((img, data.len(), FrameCtx::default()));
     }
     let prof = std::env::var_os("SCX_PROF").is_some();
     let mut tp = tick();
@@ -1762,7 +1825,10 @@ fn decode_body(data: &[u8], reference: Option<&[u8]>, ctx: Option<&FrameCtx>, th
     // a frame coded against the previous frame decodes below a copy of it
     let top = if has_ref { h } else { 0 };
     let refd = top * w;
-    if has_ref && reference.map(|x| x.len()) != Some(n * pw) {
+    if check.is_some_and(|c| c.len() != (n + refd) * pw) {
+        return Err("decodes to another size".into());
+    }
+    if has_ref && check.is_none() && reference.as_ref().map(|x| x.len()) != Some(n * pw) {
         return Err("frame needs the previous frame (same size and channels) to decode".into());
     }
     let g = r.u32()? as usize;
@@ -1860,7 +1926,7 @@ fn decode_body(data: &[u8], reference: Option<&[u8]>, ctx: Option<&FrameCtx>, th
     }
     let all_ph: Vec<usize> = (0..ntiles).filter(|&t| photo_tile(t)).collect();
     let ph_list: Vec<usize> = if fast { vec![] } else { all_ph.clone() };
-    let mut ph_flat = if ph_list.is_empty() { None } else { Some(rans::FlatTables::new(&t_ph, PH_SCALE)?) };
+    let mut ph_flat = if ph_list.is_empty() { None } else { Some(rans::FlatTables::new(&t_ph, PH_SCALE, nch * PH_CTX)?) };
     let mut ph_streams = Vec::with_capacity(ph_list.len());
     for &t in &ph_list {
         let g0 = r.pos;
@@ -1890,25 +1956,57 @@ fn decode_body(data: &[u8], reference: Option<&[u8]>, ctx: Option<&FrameCtx>, th
     }
 
     lap("header+tbl");
-    let mut rgb = vec![0u8; (n + refd) * pw];
-    if let (true, Some(rf)) = (has_ref, reference) {
-        rgb[..rf.len()].copy_from_slice(rf);
-    }
+    let owned = matches!(reference, Some(Cow::Owned(_)));
+    let mut rgb = match reference {
+        _ if check.is_some() => Vec::new(),
+        Some(Cow::Owned(mut r)) => {
+            // One buffer, of two frames, for a whole sequence. One that grows after each key frame costs its size
+            // every time on macOS, where realloc does not give the old pages back.
+            let (need, two) = ((n + refd) * pw, 2 * n * pw);
+            if r.capacity() < two {
+                let mut v = vec![0u8; two.max(need)];
+                if has_ref {
+                    v[..r.len()].copy_from_slice(&r);
+                }
+                v.truncate(need);
+                v
+            } else {
+                r.truncate(refd * pw);
+                r.resize(need, 0);
+                r
+            }
+        }
+        r => {
+            let mut rgb = vec![0u8; (n + refd) * pw];
+            if let (true, Some(r)) = (has_ref, r) {
+                rgb[..r.len()].copy_from_slice(&r);
+            }
+            rgb
+        }
+    };
     let any_photo = !all_ph.is_empty();
     let mut mask = Mask::default();
     if any_photo {
         mask = Mask::new(n + refd);
         // decode in place, one tile per work item; tiles are disjoint rectangles of rgb
         let out = SharedOut { ptr: rgb.as_mut_ptr(), len: rgb.len() };
+        // a decoded row: kept, or compared; false when it is wrong
+        let put = |at: usize, row: &[u8]| match check {
+            Some(c) => c[at..at + row.len()] == *row,
+            None => {
+                out.write(at, row);
+                true
+            }
+        };
         if let Some(tab) = &fast_tab {
             let ok: Vec<bool> = par_map(fast_list.len(), threads, |k| {
                 let rect = &rect(fast_list[k]);
                 let s = &fast_streams[k];
                 let mut br = [BitReader::new(s[0]), BitReader::new(s[1]), BitReader::new(s[2])];
-                let mut tmp = Vec::new();
+                let (mut tmp, mut right) = (Vec::new(), true);
                 fastphoto::decode_tile(rect.tw, rect.th, nch, &mut br, tab, |y, row| {
-                    out.write(((rect.y0 + y) * w + rect.x0) * pw, rgb_to_pw(row, pw, &mut tmp));
-                })
+                    right &= put(((rect.y0 + y) * w + rect.x0) * pw, rgb_to_pw(row, pw, &mut tmp));
+                }) && right
             });
             if ok.iter().any(|&g| !g) {
                 return Err("corrupt photo tile".into());
@@ -1919,16 +2017,16 @@ fn decode_body(data: &[u8], reference: Option<&[u8]>, ctx: Option<&FrameCtx>, th
             let st = &ph_streams[k];
             let mut dec = rans::MultiDecoder::<3>::new(st[0]);
             let mut raw = [BitReader::new(st[1]), BitReader::new(st[2]), BitReader::new(st[3])];
-            let mut tmp = Vec::new();
+            let (mut tmp, mut right) = (Vec::new(), true);
             photo::decode_tile(rect.tw, rect.th, nch, &mut dec, ft, &mut raw, |y, row| {
-                out.write(((rect.y0 + y) * w + rect.x0) * pw, rgb_to_pw(row, pw, &mut tmp));
+                right &= put(((rect.y0 + y) * w + rect.x0) * pw, rgb_to_pw(row, pw, &mut tmp));
             });
-            dec.at_end() && !raw.iter().any(|r| r.overrun)
+            right && dec.at_end() && !raw.iter().any(|r| r.overrun)
         };
         if let Some(ft) = &mut ph_flat {
             let ok = par_map(ph_list.len(), threads, |k| tile(k, ft));
             // the streams passed their checksums, so the tables may be ones that a version before 0.3.1 wrote wrong
-            if ok.contains(&false) && !repair_tables(&t_ph, ft, &ok, |k, ft| (tile(k, ft), rect(ph_list[k]).tw * rect(ph_list[k]).th)) {
+            if ok.contains(&false) && (check.is_some() || !repair_tables(&t_ph[..nch * PH_CTX], ft, &ok, |k, ft| (tile(k, ft), rect(ph_list[k]).tw * rect(ph_list[k]).th))) {
                 return Err("corrupt photo tile".into());
             }
         }
@@ -1939,7 +2037,7 @@ fn decode_body(data: &[u8], reference: Option<&[u8]>, ctx: Option<&FrameCtx>, th
     lap("photo");
     let (dyb, dxb) = dist_esc_bits(w, top + h);
     let tabs = LzTables { s: &t_s, d: &t_d, dy: &t_dy, dx: &t_dx, pal: &pal, litn, esc_bits, dyb, dxb };
-    let lz = LzRun { mask: &mask, w, h, top, br, nbands, streams: &band_streams, tabs: &tabs, threads };
+    let lz = LzRun { check, mask: &mask, w, h, top, br, nbands, streams: &band_streams, tabs: &tabs, threads };
     match pw {
         1 => run_lz::<1>(&mut rgb, &lz)?,
         2 => run_lz::<2>(&mut rgb, &lz)?,
@@ -1947,7 +2045,15 @@ fn decode_body(data: &[u8], reference: Option<&[u8]>, ctx: Option<&FrameCtx>, th
         _ => run_lz::<4>(&mut rgb, &lz)?,
     }
     lap("to_rgb");
-    let data = if top > 0 { rgb.split_off(refd * pw) } else { rgb };
+    let data = if top == 0 || check.is_some() {
+        rgb
+    } else if owned {
+        rgb.copy_within(refd * pw.., 0); // the caller gives the buffer back for the next frame
+        rgb.truncate(n * pw);
+        rgb
+    } else {
+        rgb.split_off(refd * pw)
+    };
     drop(lz);
     drop(tabs);
     let [s0, s1] = t_s;
@@ -1991,6 +2097,7 @@ fn repair_tables(tabs: &[Table], ft: &mut rans::FlatTables, ok: &[bool], tile: i
 }
 
 struct LzRun<'a> {
+    check: Option<&'a [u8]>,
     mask: &'a Mask,
     w: usize,
     h: usize,
@@ -2012,17 +2119,38 @@ fn exec_op<const PW: usize>(rgb: &mut [u8], pal: &[[u8; 4]], op: Op) {
     }
 }
 
+/// True if `op` gives the pixels that `px` has at its place.
+#[inline(always)]
+fn same_op<const PW: usize>(px: &[u8], pal: &[[u8; 4]], op: Op) -> bool {
+    let i = PW * op.i as usize;
+    if op.d == 0 {
+        px[i..i + PW] == pal[op.a as usize][..PW]
+    } else {
+        let (d, len) = (PW * op.d as usize, PW * op.a as usize);
+        px[i..i + len] == px[i - d..i - d + len]
+    }
+}
+
+fn run_lz<const PW: usize>(rgb: &mut [u8], z: &LzRun) -> Result<(), String> {
+    let pal = z.tabs.pal;
+    let Some(px) = z.check else {
+        return each_op(z, |op| exec_op::<PW>(rgb, pal, op));
+    };
+    let mut same = true;
+    each_op(z, |op| same &= same_op::<PW>(px, pal, op))?;
+    if same { Ok(()) } else { Err("decodes to other pixels".into()) }
+}
+
 /// LZ bands: one thread runs each operation as soon as it is decoded (no operation buffer); with more
 /// threads, bands are entropy-decoded in parallel in groups of `threads`, then run in raster order
 /// (sources are always earlier pixels). Only one group's operations are alive at a time.
-fn run_lz<const PW: usize>(rgb: &mut [u8], z: &LzRun) -> Result<(), String> {
-    let pal = z.tabs.pal;
+fn each_op(z: &LzRun, mut run: impl FnMut(Op)) -> Result<(), String> {
     let band = |bi: usize| (z.top + bi * z.br, z.top + ((bi + 1) * z.br).min(z.h));
     let refd = z.top * z.w;
     if z.threads <= 1 {
         for bi in 0..z.nbands {
             let (y0, y1) = band(bi);
-            decode_band_ops(z.mask, z.w, y0, y1, refd, &z.streams[bi], z.tabs, |op| exec_op::<PW>(rgb, pal, op))?;
+            decode_band_ops(z.mask, z.w, y0, y1, refd, &z.streams[bi], z.tabs, &mut run)?;
         }
         return Ok(());
     }
@@ -2036,7 +2164,7 @@ fn run_lz<const PW: usize>(rgb: &mut [u8], z: &LzRun) -> Result<(), String> {
         });
         for ops in band_ops {
             for op in ops? {
-                exec_op::<PW>(rgb, pal, op);
+                run(op);
             }
         }
     }
@@ -2063,15 +2191,16 @@ fn rgb_to_pw<'a>(row: &'a [u8], pw: usize, tmp: &'a mut Vec<u8>) -> &'a [u8] {
 mod tests {
     use super::*;
     thread_local! {
-        /// How many of the next checks in `encode_checked` see a wrong pixel; None = none, and a check that fails is a bug.
+        /// How many of the next checks in `encode_checked` fail; None = none, and a check that fails is a bug.
         pub static SPOIL: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     }
-    pub fn spoil(mut back: Result<(Image, FrameCtx), String>) -> Result<(Image, FrameCtx), String> {
+    pub fn spoil(check: Result<FrameCtx, String>) -> Result<FrameCtx, String> {
         if let Some(n) = SPOIL.get().filter(|&n| n > 0) {
             SPOIL.set(Some(n - 1));
-            back.as_mut().unwrap().0.data[0] ^= 1;
+            check.expect("the frame was right");
+            return Err("spoiled".into());
         }
-        back
+        check
     }
     #[test]
     fn a_frame_that_fails_its_check_is_coded_again() {
@@ -2491,6 +2620,40 @@ mod tests {
             let (e, _) = encode_frame(cur, Some(prev), w, h, 3, &opt);
             assert!(e.len() < max, "{} bytes, limit {max} (key frame {key})", e.len());
             assert_eq!(decode_frame(&e, Some(prev), 1).unwrap().data, cur);
+        }
+    }
+
+    /// `encode_checked` compares while it decodes: a wrong pixel anywhere, from any coder, must fail.
+    #[test]
+    fn the_check_sees_every_wrong_pixel() {
+        let (w, h) = (288, 160);
+        for ch in 1..=4 {
+            let frame = |t: usize| -> Vec<u8> {
+                (0..w * h * ch).map(|i| {
+                    let (x, y, c) = (i / ch % w, i / ch / w, i % ch);
+                    match c {
+                        1 | 3 if ch % 2 == 0 && c == ch - 1 => 255,
+                        _ if x < 128 => grainy(x + 5120 * t, y, c),
+                        _ if x % 37 == 0 && y % 29 == 0 => (x + y) as u8,
+                        _ => if (x + 7 * t) / 5 % 3 == y / 9 % 2 { 20 } else { 230 },
+                    }
+                }).collect()
+            };
+            let mut rows = [frame(0), frame(1)].concat();
+            for (level, threads, top) in [(0, 1, 0), (5, 1, 0), (5, 3, 0), (0, 3, h), (5, 1, h)] {
+                let from = (h - top) * w * ch;
+                let rows = &mut rows[from..];
+                let opt = Options { threads, ..Options::level(level) };
+                let (out, st, _) = encode_body(rows, w, h, top, None, &opt, ch);
+                assert!(st.photo_tiles > 0 && st.literals > 0 && st.matches > 0, "{ch} channels, level {level}, top {top}: {st:?}");
+                check_rows(&out, rows, None, w, h, ch, threads).unwrap();
+                for i in (top * w * ch..rows.len()).step_by(691) {
+                    rows[i] ^= 1;
+                    assert!(check_rows(&out, rows, None, w, h, ch, threads).is_err(), "{ch} channels, level {level}, byte {i}");
+                    rows[i] ^= 1;
+                }
+                assert!(check_rows(&out, &rows[w * ch..], None, w, h, ch, threads).is_err());
+            }
         }
     }
 

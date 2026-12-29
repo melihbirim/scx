@@ -10,6 +10,8 @@ use crate::Pix;
 pub const PH_CTX: usize = 48;
 pub const PH_TABLES: usize = 3 * PH_CTX;
 pub const PH_ALPHA: usize = 64;
+/// First symbol of the second channel (see the end of `encode_tile`); less than 2^12.
+const CH: u16 = (PH_CTX * PH_ALPHA) as u16;
 
 #[inline]
 pub(crate) fn to_ycocg(k: u32) -> [i32; 3] {
@@ -146,6 +148,43 @@ pub fn encode_tile(px: &Pix, w: usize, r: &TileRect, nch: usize, syms: &mut Vec<
         std::mem::swap(&mut pa, &mut pc);
         std::mem::swap(&mut ra, &mut rc);
     }
+}
+
+/// The symbols of `encode_tile` in 12 bits each, for the time they wait to be coded: the channel, which takes the
+/// other bits, is the symbol's index modulo nch.
+pub fn pack(syms: &mut [u16], nch: usize) -> Vec<u8> {
+    if nch == 3 {
+        for px in syms.chunks_exact_mut(3) {
+            px[1] -= CH;
+            px[2] -= 2 * CH;
+        }
+    }
+    let mut out = vec![0u8; syms.len().div_ceil(2) * 3];
+    let pairs = syms.chunks_exact(2);
+    if let ([a], Some(o)) = (pairs.remainder(), out.last_chunk_mut::<3>()) {
+        o[..2].copy_from_slice(&a.to_le_bytes());
+    }
+    for (o, p) in out.chunks_exact_mut(3).zip(pairs) {
+        (o[0], o[1], o[2]) = (p[0] as u8, (p[0] >> 8) as u8 | (p[1] << 4) as u8, (p[1] >> 4) as u8);
+    }
+    out
+}
+
+/// The `n` symbols that `pack` got.
+pub fn unpack(packed: &[u8], n: usize, nch: usize) -> Vec<u16> {
+    let mut out = vec![0u16; packed.len() / 3 * 2];
+    for (o, p) in out.chunks_exact_mut(2).zip(packed.chunks_exact(3)) {
+        let (a, b, c) = (p[0] as u16, p[1] as u16, p[2] as u16);
+        (o[0], o[1]) = (a | (b & 15) << 8, b >> 4 | c << 4);
+    }
+    out.truncate(n);
+    if nch == 3 {
+        for px in out.chunks_exact_mut(3) {
+            px[1] += CH;
+            px[2] += 2 * CH;
+        }
+    }
+    out
 }
 
 /// Decode one photo tile straight into packed RGB. Per row: (A) tokens and residuals, whose contexts
