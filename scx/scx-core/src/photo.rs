@@ -25,12 +25,13 @@ pub(crate) fn to_ycocg(k: u32) -> [i32; 3] {
     [t + (cg >> 1), co, cg]
 }
 
+/// Wraps, like all sums of residuals in `decode_tile`: in a damaged file they can have any value.
 #[inline]
 pub(crate) fn from_ycocg(y: i32, co: i32, cg: i32) -> u32 {
-    let t = y - (cg >> 1);
-    let g = cg + t;
-    let b = t - (co >> 1);
-    let r = b + co;
+    let t = y.wrapping_sub(cg >> 1);
+    let g = cg.wrapping_add(t);
+    let b = t.wrapping_sub(co >> 1);
+    let r = b.wrapping_add(co);
     (((r & 255) as u32) << 16) | (((g & 255) as u32) << 8) | (b & 255) as u32
 }
 
@@ -211,23 +212,23 @@ pub fn decode_tile(tw: usize, th: usize, nch: usize, dec: &mut MultiDecoder<3>, 
                 let iw = if x > 0 { x - 1 } else { x };
                 for ch in 0..nch {
                     let nn = pa[x][ch];
-                    let act = (nn - pa[iw][ch]).abs() + (pa[ie][ch] - nn).abs();
+                    let act = nn.wrapping_sub(pa[iw][ch]).wrapping_abs().wrapping_add(pa[ie][ch].wrapping_sub(nn).wrapping_abs());
                     base[x][ch] = q_act(act) * 4;
-                    en[x][ch] = ra[x][ch].abs();
+                    en[x][ch] = ra[x][ch].wrapping_abs();
                 }
             }
             let ie = if tw > 1 { 1 } else { 0 };
             for ch in 0..nch {
-                e0[ch] = ra[ie][ch].abs();
+                e0[ch] = ra[ie][ch].wrapping_abs();
             }
         }
         // (A) tokens
         for x in 0..tw {
             for ch in 0..nch {
-                let ew = if x > 0 { rc[x - 1][ch].abs() * wmul } else { e0[ch] };
-                let mut c = base[x][ch] + q_err(en[x][ch] + ew);
+                let ew = if x > 0 { rc[x - 1][ch].wrapping_abs().wrapping_mul(wmul) } else { e0[ch] };
+                let mut c = base[x][ch] + q_err(en[x][ch].wrapping_add(ew));
                 if ch > 0 {
-                    c = c * 3 + q_y(rc[x][0].abs());
+                    c = c * 3 + q_y(rc[x][0].wrapping_abs());
                 }
                 let st = if nch == 3 { ch } else { j };
                 j = if j == 2 { 0 } else { j + 1 };
@@ -241,7 +242,7 @@ pub fn decode_tile(tw: usize, th: usize, nch: usize, dec: &mut MultiDecoder<3>, 
             for ch in 0..nch {
                 let pred = if y > 0 && x > 0 {
                     let (n, wv, nw) = (pa[x][ch], pc[x - 1][ch], pa[x - 1][ch]);
-                    (n + wv - nw).clamp(n.min(wv), n.max(wv))
+                    n.wrapping_add(wv).wrapping_sub(nw).clamp(n.min(wv), n.max(wv))
                 } else if y > 0 {
                     pa[x][ch]
                 } else if x > 0 {
