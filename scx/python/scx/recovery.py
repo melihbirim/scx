@@ -17,7 +17,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import ScxError, SequenceReader, _recover, _write_new
+from . import ScxError, SequenceReader, _recover, _source, _write_new
 
 
 def add_command(sub) -> None:
@@ -62,7 +62,7 @@ def run(a) -> int:
         for p in (a.o, a.report):
             if p and os.path.lexists(p):
                 raise FileExistsError(f"{p} is already there")
-        report, new = _recover(a.file.read_bytes(), os.cpu_count() or 1, a.max_pixels)
+        report, new = _recover(_source(a.file), os.cpu_count() or 1, a.max_pixels)
         if new and a.png:  # first: here a name can be taken, and then nothing is written
             _write_pngs(new, a.png)
         if new and a.o:

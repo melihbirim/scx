@@ -1749,10 +1749,10 @@ fn decode_impl_ref(data: &[u8], reference: Option<&[u8]>, ctx: Option<&FrameCtx>
     decode_whole(data, reference.map(Cow::Borrowed), ctx, threads, verify)
 }
 
-/// `decode_frame_ctx` that takes over the previous frame's buffer: with a borrowed one, the frame, two buffers for
-/// decoding and the previous frame are in memory together. On an error the previous frame is gone.
-pub(crate) fn decode_next(data: &[u8], prev: Option<Vec<u8>>, ctx: Option<&FrameCtx>, threads: usize) -> Result<(Image, FrameCtx), String> {
-    decode_whole(data, prev.map(Cow::Owned), ctx, threads, true)
+/// `decode_frame_ctx` in the previous frame's buffer (empty = there is none): with a borrowed one, the frame, two
+/// buffers for decoding and the previous frame are in memory together. On an error the previous frame is gone.
+pub(crate) fn decode_next(data: &[u8], prev: Vec<u8>, ctx: Option<&FrameCtx>, threads: usize) -> Result<(Image, FrameCtx), String> {
+    decode_whole(data, Some(Cow::Owned(prev)), ctx, threads, true)
 }
 
 fn decode_whole(data: &[u8], reference: Option<Cow<[u8]>>, ctx: Option<&FrameCtx>, threads: usize, verify: bool) -> Result<(Image, FrameCtx), String> {
@@ -1959,9 +1959,22 @@ fn decode_body(data: &[u8], reference: Option<Cow<[u8]>>, check: Option<&[u8]>, 
     let owned = matches!(reference, Some(Cow::Owned(_)));
     let mut rgb = match reference {
         _ if check.is_some() => Vec::new(),
-        Some(Cow::Owned(mut r)) if has_ref => {
-            r.resize((n + refd) * pw, 0);
-            r
+        Some(Cow::Owned(mut r)) => {
+            // One buffer, of two frames, for a whole sequence. One that grows after each key frame costs its size
+            // every time on macOS, where realloc does not give the old pages back.
+            let (need, two) = ((n + refd) * pw, 2 * n * pw);
+            if r.capacity() < two {
+                let mut v = vec![0u8; two.max(need)];
+                if has_ref {
+                    v[..r.len()].copy_from_slice(&r);
+                }
+                v.truncate(need);
+                v
+            } else {
+                r.truncate(refd * pw);
+                r.resize(need, 0);
+                r
+            }
         }
         r => {
             let mut rgb = vec![0u8; (n + refd) * pw];

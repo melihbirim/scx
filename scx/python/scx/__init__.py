@@ -27,6 +27,7 @@ import errno
 import functools
 import itertools
 import json
+import mmap
 import os
 import shutil
 import struct
@@ -204,9 +205,35 @@ def encode_webp(img, level: int = 1, threads: int = 1) -> bytes:
     return _take(out, n.value)
 
 
-def _buf(data) -> tuple[bytes, object]:
+def _buf(data) -> tuple[Union[bytes, mmap.mmap], object]:
+    if isinstance(data, mmap.mmap):
+        return data, _ptr(np.frombuffer(data, np.uint8))
     b = bytes(data) if not isinstance(data, bytes) else data
     return b, C.cast(C.c_char_p(b), C.POINTER(C.c_uint8))
+
+
+_MAP_FROM = 1 << 26  # bytes; a mapped file stays open, so many small ones could reach the system's limit
+
+
+def _contents(f, size: Optional[int] = None) -> Union[bytes, mmap.mmap]:
+    """An open file's bytes, or the first `size` of them. A large file is mapped: only the parts that are used take
+    memory, and the system can take that back."""
+    n = os.fstat(f.fileno()).st_size
+    n = n if size is None else min(n, size)
+    if n >= _MAP_FROM and os.name == "posix":  # Windows would not let anyone replace the file until it is closed
+        try:
+            return mmap.mmap(f.fileno(), n, access=mmap.ACCESS_READ)
+        except (OSError, ValueError):
+            pass  # not every file system can
+    data = f.read()  # one read(n) stops at 2 GB
+    return data if size is None else data[:size]
+
+
+def _source(source) -> Union[bytes, bytearray, memoryview, mmap.mmap]:
+    if not isinstance(source, (str, os.PathLike)):
+        return bytes(source) if isinstance(source, mmap.mmap) else source  # the caller may close its map
+    with open(source, "rb") as f:
+        return _contents(f)
 
 
 def info(data) -> tuple[int, int, int]:
@@ -236,15 +263,20 @@ def decode(data, threads: int = 1, max_pixels: Optional[int] = 1 << 28) -> np.nd
 _PART = b"SCXP"  # a .part file: "SCXP" | u32 key_interval | (u32 length, coded frame) for each frame
 
 
+def _parts(coded: list, key_interval: int) -> list:
+    """The pieces of an SCXQ file of these coded frames."""
+    return [b"SCXQ", struct.pack(f"<{2 + len(coded)}I", len(coded), key_interval, *map(len, coded)), *coded]
+
+
 def _sequence(coded: list, key_interval: int) -> bytes:
-    """An SCXQ file of these coded frames."""
-    return b"".join([b"SCXQ", struct.pack(f"<{2 + len(coded)}I", len(coded), key_interval, *map(len, coded)), *coded])
+    return b"".join(_parts(coded, key_interval))
 
 
-def _part_frames(data: bytes) -> tuple[list, int]:
-    """The coded frames in a .part file, up to the first that is not whole, and its key_interval."""
+def _part_frames(data) -> tuple[list, int]:
+    """The coded frames in a .part file (views of data), up to the first that is not whole, and its key_interval."""
     if data[:4] != _PART or len(data) < 8:
         raise ScxError("not a .part file of a SequenceWriter")
+    data = memoryview(data)
     coded, pos = [], 8
     while pos + 4 <= len(data):
         end = pos + 4 + int.from_bytes(data[pos:pos + 4], "little")
@@ -258,13 +290,21 @@ def _part_frames(data: bytes) -> tuple[list, int]:
     return coded, int.from_bytes(data[4:8], "little")
 
 
-def _write_file(path: str, data: bytes, tmp: str) -> None:
-    """path holds all of data, or on an error what it held before."""
+def _decoded(coded: list) -> Iterator[np.ndarray]:
+    """The frames of a .part file, decoded from one key frame to the next with only those coded frames in memory."""
+    keys = [k for k, f in enumerate(coded) if k == 0 or not f[16] & 1]  # bit 0: made from the frame before
+    for a, b in zip(keys, keys[1:] + [len(coded)]):
+        with SequenceReader(_sequence(coded[a:b], b - a), max_pixels=None) as r:
+            yield from r
+
+
+def _write_file(path: str, parts: list, tmp: str) -> None:
+    """path holds all of the parts, or on an error what it held before."""
     try:
         with open(tmp, "wb") as f:
             if os.path.exists(path):
                 shutil.copymode(path, tmp)
-            f.write(data)
+            f.writelines(parts)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
@@ -278,16 +318,16 @@ def recover(part: Union[str, os.PathLike], path: Union[str, os.PathLike]) -> int
     the number of frames: every one whose add() had returned. The .part file is left as it is."""
     if os.path.exists(path):
         raise FileExistsError(errno.EEXIST, "already there", os.fspath(path))
-    coded, key_interval = _part_frames(Path(part).read_bytes())
+    coded, key_interval = _part_frames(_source(part))
     n = 0
     try:
-        for _ in SequenceReader(_sequence(coded, key_interval), max_pixels=None):
+        for _ in _decoded(coded):
             n += 1
     except ScxError:
         pass  # damaged from here on
     if n == 0:
         raise ScxError("no whole frame in the .part file")
-    _write_file(os.fspath(path), _sequence(coded[:n], key_interval), os.fspath(path) + ".tmp")
+    _write_file(os.fspath(path), _parts(coded[:n], key_interval), os.fspath(path) + ".tmp")
     return n
 
 
@@ -326,8 +366,7 @@ def recover_archive(source: Union[bytes, bytearray, memoryview, str, os.PathLike
     With a path, the intact groups go to a new archive there. Frames keep their numbers: a missing frame is
     listed in SequenceReader.missing, and reading it is an error. The source is only read, and an existing file is never
     replaced. Groups over max_pixels are not decoded and count as missing (None = no limit)."""
-    data = Path(source).read_bytes() if isinstance(source, (str, os.PathLike)) else source
-    report, new = _recover(data, threads, max_pixels)
+    report, new = _recover(_source(source), threads, max_pixels)
     if path is not None:
         if not new:
             raise ScxError("no group could be recovered")
@@ -423,10 +462,14 @@ class SequenceWriter:
         self._ends.append(end + len(rec))
         self._broken = False
 
-    @_one_at_a_time
     def finish(self) -> bytes:
         """The file. When writing it to path fails, the frames stay in the .part file and finish()
-        can be called again."""
+        can be called again. Leaving a with block writes the same file without holding it in memory."""
+        return self._finish(True)
+
+    @_one_at_a_time
+    def _finish(self, wanted: bool) -> Optional[bytes]:
+        """finish(); when the bytes are not wanted, a file at path is written without having them in memory."""
         if self._done:
             raise ValueError("sequence already finished")
         if self.frames == 0:
@@ -439,17 +482,18 @@ class SequenceWriter:
             return _take(out, n.value)
         self._keep = True
         self._part.seek(0)
-        coded, _ = _part_frames(self._part.readall()[:self._ends[-1]])  # one read() stops at 2 GB
+        coded, _ = _part_frames(_contents(self._part, self._ends[-1]))
         if len(coded) != len(self._ends):
             raise ScxError(f"{self._part.name} was changed: {len(coded)} of {len(self._ends)} frames are left")
-        data = _sequence(coded, self.key_interval)
-        del coded
         if self.group:
-            with SequenceReader(data, max_pixels=None) as r, SequenceWriter(group=self.group, recoverable=self.recoverable, **self._args) as g:
-                for frame in r:
+            with SequenceWriter(group=self.group, recoverable=self.recoverable, **self._args) as g:
+                for frame in _decoded(coded):
                     g.add(frame)
-                data = g.finish()
-        _write_file(self._target, data, self._part.name[:-4] + "tmp")
+                parts = [g.finish()]
+        else:
+            parts = _parts(coded, self.key_interval)
+        _write_file(self._target, parts, self._part.name[:-4] + "tmp")
+        data = b"".join(parts) if wanted else None
         self._keep = False
         self._close()
         return data
@@ -480,7 +524,7 @@ class SequenceWriter:
 
     def __exit__(self, *_):
         if self.frames and not self._done:
-            self.finish()
+            self._finish(False)
         else:
             self.close()
 
@@ -519,12 +563,13 @@ class SequenceReader:
     is cheap (groups of screenshots with few colours are decoded whole and kept). Frames are returned
     as new arrays. max_pixels limits what is decoded at once: a frame, or a group.
     missing lists the frames that an archive made by recover_archive() lacks, as ranges. They count in len(r), and
-    reading one raises ScxError."""
+    reading one raises ScxError.
+    A file of 64 MB or more is read from disk as needed (not on Windows): it may be replaced or deleted while the reader
+    is open, but a program that shortens it or writes into it breaks the reader."""
 
     def __init__(self, source: Union[bytes, bytearray, memoryview, str, os.PathLike], threads: int = 1, max_pixels: Optional[int] = 1 << 28):
         self._lock, self._busy = threading.RLock(), False  # a decoder is for one thread at a time
-        data = Path(source).read_bytes() if isinstance(source, (str, os.PathLike)) else source
-        self._data, p = _buf(data)  # kept alive: the decoder reads from it
+        self._data, p = _buf(_source(source))  # kept alive: the decoder reads from it
         self._dec = C.c_void_p()
         if self._data[:4] == _PART:
             raise ScxError("the .part file of a SequenceWriter that did not finish: scx.recover() makes a sequence of it")
@@ -607,6 +652,7 @@ class SequenceReader:
         old, self._dec = self._dec, C.c_void_p()
         if old:
             _lib.scx_seq_decoder_free(old)
+        self._data = b""  # and a mapped file is closed
 
     def __enter__(self):
         return self

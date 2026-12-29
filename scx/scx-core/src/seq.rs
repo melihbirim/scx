@@ -153,6 +153,7 @@ impl SeqEncoder {
                 return Err("frame size does not match the stream".into());
             }
             self.pending.truncate(self.n % self.group * px.len()); // without a frame that was refused
+            self.pending.reserve_exact(self.group * px.len() - self.pending.len()); // once: it never grows, see decode_body
             self.pending.extend_from_slice(px);
             let full = self.pending.len() == self.group * px.len();
             if full {
@@ -208,8 +209,8 @@ impl SeqEncoder {
         for c in &self.coded {
             out.extend_from_slice(&(c.len() as u32).to_le_bytes());
         }
-        for c in &self.coded {
-            out.extend_from_slice(c);
+        for c in self.coded {
+            out.extend_from_slice(&c); // and c is freed
         }
         out
     }
@@ -510,7 +511,7 @@ impl<'a> SeqDecoder<'a> {
         }
         let (a, b) = self.ix.ranges[self.pos];
         let f = &self.data[a..b];
-        let prev = self.cur.take().map(|p| p.data).filter(|_| needs_reference(f)); // else freed before decoding
+        let prev = self.cur.take().map_or(Vec::new(), |p| p.data);
         let (img, c) = decode_next(f, prev, self.ctx.as_ref(), self.threads)?;
         self.cur = Some(img);
         self.ctx = Some(c);

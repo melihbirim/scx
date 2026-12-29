@@ -146,7 +146,7 @@ class Recorder:
         except Exception:
             pass  # raised below, after the other frames are written
         if self.times:
-            self._writer.finish()
+            self._writer._finish(False)
             shape = self._last.shape
             meta = {"width": shape[1], "height": shape[0], "frames": len(self.times), "times": self.times}
             with open(self.path + ".json", "w") as f:
