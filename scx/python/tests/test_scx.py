@@ -318,11 +318,14 @@ def test_large_files_are_not_read_whole():
                 assert open(path, "rb").read() == want and os.listdir(d).count("run.scxq.part") == 0
                 assert scx.recover(again + ".part", again) == 9
                 r = scx.SequenceReader(path)
-                assert isinstance(r._data, mmap.mmap) or os.name != "posix"
-                os.replace(again, path)  # the open file is still the old one
+                assert isinstance(r._data, mmap.mmap)
+                if os.name == "posix":
+                    os.replace(again, path)  # the open file is still the old one
                 for k in (8, 0, 3, 4, 7):
                     assert np.array_equal(r[k], frames[k]) and np.array_equal(scx.SequenceReader(path)[k], frames[k])
                 r.close()
+                if os.name != "posix":
+                    os.replace(again, path)  # Windows allows it from here on
                 # a map of the caller's own may be closed
                 with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
                     r = scx.SequenceReader(m)

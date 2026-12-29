@@ -89,6 +89,15 @@ int scx_seq_encoder_finish(ScxSeqEncoder *enc, uint8_t **out, size_t *out_len);
    cannot read it. The scx_seq_decoder functions below read both. */
 int scx_seq_encoder_finish_archive(ScxSeqEncoder *enc, uint8_t **out, size_t *out_len);
 
+/* Group mode, for long recordings: call this after every add. When that add completed a group, *out is the coded
+   group (free with scx_free) and the encoder no longer holds it; else *out is NULL and *out_len 0. Store the groups
+   in order. The two finish functions then return the file without these groups, and they belong in it like this:
+     scx_seq_encoder_finish:         the first 16 + 4 * g bytes (g = frames / group, rounded up), the stored groups, the rest
+     scx_seq_encoder_finish_archive: before each stored group the next 48 bytes, then the rest
+   The result is the same file, byte for byte. (group is bytes 8 to 11 of the first: fewer than asked for when a
+   block cannot hold that many.) */
+int scx_seq_encoder_take_group(ScxSeqEncoder *enc, uint8_t **out, size_t *out_len);
+
 /* Free an encoder without writing the file. NULL is ignored. */
 void scx_seq_encoder_free(ScxSeqEncoder *enc);
 

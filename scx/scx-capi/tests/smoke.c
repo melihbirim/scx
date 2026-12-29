@@ -104,6 +104,30 @@ static int recovery(uint32_t ch) {
     if (scx_seq_encoder_new_grouped(w, h, ch, group, NULL, &enc) != SCX_OK) return 1;
     for (uint32_t t = 0; t < n; t++) scx_seq_encoder_add(enc, frames + t * stride * h, stride);
     if (scx_seq_encoder_finish_archive(enc, &file, &file_len) != SCX_OK || memcmp(file, "SCXA", 4)) { printf("archive: %s\n", scx_last_error()); return 1; }
+    /* the same file from groups that are stored as they are coded */
+    ScxSeqEncoder *live;
+    uint8_t *built = malloc(file_len), *block, *rest; size_t at = 0, len, rest_len, used = 0;
+    if (scx_seq_encoder_new_grouped(w, h, ch, group, NULL, &live) != SCX_OK) return 1;
+    for (uint32_t t = 0; t < n; t++) {
+        scx_seq_encoder_add(live, frames + t * stride * h, stride);
+        if (scx_seq_encoder_take_group(live, &block, &len) != SCX_OK || (len != 0) != (t % group == group - 1)) { printf("take group: frame %u\n", t); return 1; }
+        if (!len) continue;
+        at += 48; /* its header comes with the rest */
+        if (at + len > file_len) return 1;
+        memcpy(built + at, block, len);
+        at += len;
+        scx_free(block, len);
+    }
+    if (scx_seq_encoder_finish_archive(live, &rest, &rest_len) != SCX_OK) return 1;
+    for (size_t p = 0; p < at; used += 48) {
+        memcpy(built + p, rest + used, 48);
+        p += 48 + ((size_t)built[p + 36] | (size_t)built[p + 37] << 8 | (size_t)built[p + 38] << 16);
+    }
+    if (at + rest_len - used != file_len) { printf("stored groups: other size\n"); return 1; }
+    memcpy(built + at, rest + used, rest_len - used);
+    if (memcmp(built, file, file_len)) { printf("stored groups: another file\n"); return 1; }
+    free(built);
+    scx_free(rest, rest_len);
     /* the second group starts after the header (48 bytes) and block of the first; damage its block, cut the index off */
     size_t second = 48 + ((size_t)file[36] | (size_t)file[37] << 8 | (size_t)file[38] << 16);
     file[second + 100] ^= 0x10;
