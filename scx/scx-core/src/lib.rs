@@ -1617,9 +1617,27 @@ struct Op {
     d: u32,
 }
 
+/// The photo tiles, as the header has them: one bit per tile. A mask of all pixels costs an eighth of a gray image.
+struct PhotoTiles<'a> {
+    bits: &'a [u8],
+    any: bool,
+    tlog: u8,
+    cols: usize,
+    top: usize,
+}
+
+impl PhotoTiles<'_> {
+    /// Is pixel i in a photo tile, and where does the tile (or the image) end in this row?
+    fn at(&self, i: usize, w: usize) -> (bool, usize) {
+        let (x, y) = (i % w, i / w - self.top);
+        let ti = (y >> self.tlog) * self.cols + (x >> self.tlog);
+        (self.bits[ti / 8] >> (ti % 8) & 1 == 1, i - x + (((x >> self.tlog) + 1) << self.tlog).min(w))
+    }
+}
+
 /// Phase 1: entropy-decode one band (rows y0..y1) into operations. Needs no pixels, so bands run in parallel.
 /// Entropy-decode one band into operations, passed to `emit` in raster order.
-fn decode_band_ops(mask: &Mask, w: usize, y0: usize, y1: usize, refd: usize, st: &[&[u8]; 5], t: &LzTables, mut emit: impl FnMut(Op)) -> Result<(), String> {
+fn decode_band_ops(photo: &PhotoTiles, w: usize, y0: usize, y1: usize, refd: usize, st: &[&[u8]; 5], t: &LzTables, mut emit: impl FnMut(Op)) -> Result<(), String> {
     let n = y1 * w;
     let litn = t.litn;
     let mut ds = Decoder::new(st[0]);
@@ -1627,14 +1645,18 @@ fn decode_band_ops(mask: &Mask, w: usize, y0: usize, y1: usize, refd: usize, st:
     let mut ddy = Decoder::new(st[2]);
     let mut ddx = Decoder::new(st[3]);
     let mut rawl = BitReader::new(st[4]);
-    let any_photo = !mask.is_empty();
     let mut recent = init_recent(w, refd);
     let mut last_lit = true;
     let mut i = y0 * w;
+    let mut clear = if photo.any { i } else { n }; // no photo pixel from i up to here
     while i < n {
-        if any_photo && mask.get(i) {
-            i += 1;
-            continue;
+        if i >= clear {
+            let (is_photo, end) = photo.at(i, w);
+            clear = end;
+            if is_photo {
+                i = end;
+                continue;
+            }
         }
         let s = ds.get(&t.s[last_lit as usize]);
         if s <= litn {
@@ -1891,13 +1913,9 @@ fn decode_body(data: &[u8], reference: Option<Cow<[u8]>>, check: Option<&[u8]>, 
             }
             tabs.push(t.clone());
         } else {
-            tabs.push(Table::read(&mut r, a)?);
+            tabs.push(Table::read_opt(&mut r, a, false)?); // lookup arrays: after the photo tiles
         }
     }
-    let t_dx = tabs.pop().unwrap();
-    let t_dy = tabs.pop().unwrap();
-    let t_d = tabs.pop().unwrap();
-    let t_s = [tabs.remove(0), tabs.remove(0)];
     let mut t_ph = Vec::with_capacity(PH_TABLES);
     let mut fast_tab = None;
     let any_ph = (0..ntiles).any(|t| photo_tile(t));
@@ -1985,9 +2003,7 @@ fn decode_body(data: &[u8], reference: Option<Cow<[u8]>>, check: Option<&[u8]>, 
         }
     };
     let any_photo = !all_ph.is_empty();
-    let mut mask = Mask::default();
     if any_photo {
-        mask = Mask::new(n + refd);
         // decode in place, one tile per work item; tiles are disjoint rectangles of rgb
         let out = SharedOut { ptr: rgb.as_mut_ptr(), len: rgb.len() };
         // a decoded row: kept, or compared; false when it is wrong
@@ -2030,14 +2046,21 @@ fn decode_body(data: &[u8], reference: Option<Cow<[u8]>>, check: Option<&[u8]>, 
                 return Err("corrupt photo tile".into());
             }
         }
-        for &t in &all_ph {
-            mask.set_rect(w, &rect(t));
-        }
     }
+    // the photo tables and the lookup arrays of the LZ tables are large next to a small image: never hold both
+    drop((ph_flat, t_ph, fast_tab));
+    for t in &mut tabs {
+        t.build_slots();
+    }
+    let t_dx = tabs.pop().unwrap();
+    let t_dy = tabs.pop().unwrap();
+    let t_d = tabs.pop().unwrap();
+    let t_s = [tabs.remove(0), tabs.remove(0)];
+    let photo = PhotoTiles { bits: bm, any: any_photo, tlog, cols: tcols, top };
     lap("photo");
     let (dyb, dxb) = dist_esc_bits(w, top + h);
     let tabs = LzTables { s: &t_s, d: &t_d, dy: &t_dy, dx: &t_dx, pal: &pal, litn, esc_bits, dyb, dxb };
-    let lz = LzRun { check, mask: &mask, w, h, top, br, nbands, streams: &band_streams, tabs: &tabs, threads };
+    let lz = LzRun { check, photo: &photo, w, h, top, br, nbands, streams: &band_streams, tabs: &tabs, threads };
     match pw {
         1 => run_lz::<1>(&mut rgb, &lz)?,
         2 => run_lz::<2>(&mut rgb, &lz)?,
@@ -2098,7 +2121,7 @@ fn repair_tables(tabs: &[Table], ft: &mut rans::FlatTables, ok: &[bool], tile: i
 
 struct LzRun<'a> {
     check: Option<&'a [u8]>,
-    mask: &'a Mask,
+    photo: &'a PhotoTiles<'a>,
     w: usize,
     h: usize,
     top: usize,
@@ -2150,7 +2173,7 @@ fn each_op(z: &LzRun, mut run: impl FnMut(Op)) -> Result<(), String> {
     if z.threads <= 1 {
         for bi in 0..z.nbands {
             let (y0, y1) = band(bi);
-            decode_band_ops(z.mask, z.w, y0, y1, refd, &z.streams[bi], z.tabs, &mut run)?;
+            decode_band_ops(z.photo, z.w, y0, y1, refd, &z.streams[bi], z.tabs, &mut run)?;
         }
         return Ok(());
     }
@@ -2160,7 +2183,7 @@ fn each_op(z: &LzRun, mut run: impl FnMut(Op)) -> Result<(), String> {
             let bi = g0 + k;
             let (y0, y1) = band(bi);
             let mut ops = Vec::with_capacity(z.streams[bi][0].len());
-            decode_band_ops(z.mask, z.w, y0, y1, refd, &z.streams[bi], z.tabs, |op| ops.push(op)).map(|_| ops)
+            decode_band_ops(z.photo, z.w, y0, y1, refd, &z.streams[bi], z.tabs, |op| ops.push(op)).map(|_| ops)
         });
         for ops in band_ops {
             for op in ops? {
