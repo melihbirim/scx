@@ -130,7 +130,14 @@ impl Table {
                 s
             })
             .collect();
-        if build_slots && !self.is_empty() {
+        if build_slots {
+            self.build_slots();
+        }
+    }
+
+    /// Make the array that `Decoder` looks symbols up in, if there is none yet.
+    pub fn build_slots(&mut self) {
+        if self.slot.is_empty() && !self.is_empty() {
             let mut slot = vec![0u16; 1 << self.scale];
             for (s, (&st, &f)) in self.start.iter().zip(&self.freq).enumerate() {
                 slot[st as usize..(st + f) as usize].fill(s as u16);
@@ -167,7 +174,7 @@ impl Table {
         Self::read_opt(r, alphabet, true)
     }
 
-    /// Read a table; `slots` = false skips the slot array (for tables only used via FlatTables).
+    /// Read a table; `slots` = false skips the slot array (for tables only used via FlatTables, or before `build_slots`).
     pub fn read_opt(r: &mut ByteReader, alphabet: usize, slots: bool) -> Result<Table, String> {
         let scale = r.u8()? as u32;
         if !(1..=16).contains(&scale) {
