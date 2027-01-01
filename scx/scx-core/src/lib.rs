@@ -249,8 +249,11 @@ impl Mask {
     }
     fn set_rect(&mut self, w: usize, r: &TileRect) {
         for y in r.y0..r.y0 + r.th {
-            for i in y * w + r.x0..y * w + r.x0 + r.tw {
-                self.bits[i >> 6] |= 1 << (i & 63);
+            let (mut i, end) = (y * w + r.x0, y * w + r.x0 + r.tw);
+            while i < end {
+                let e = ((i | 63) + 1).min(end);
+                self.bits[i >> 6] |= u64::MAX >> (64 - (e - i)) << (i & 63);
+                i = e;
             }
         }
     }
@@ -443,10 +446,12 @@ fn build_links<const PW: usize>(rgb: &[u8], step: usize, mask: &Mask, n: usize, 
     let pw = PW;
     let lim = n.saturating_sub(3); // hash4 needs 4 pixels
     let from = |b: usize| (ranges[b].0 * w).min(lim);
-    // pass 1: mark each band's chained positions
-    let marks: Vec<Vec<u64>> = par_map(nbands, threads, |b| {
-        let p0 = from(b);
-        let p1 = (ranges[b].1 * w).min(lim);
+    // pass 1: mark each band's chained positions, in pieces of 64 rows, which are whole words: there are
+    // few bands, and the last one is often small
+    let pieces: Vec<(usize, usize)> = ranges.iter().flat_map(|&(y0, y1)| (y0..y1).step_by(64).map(move |y| (y, (y + 64).min(y1)))).collect();
+    let marked: Vec<Vec<u64>> = par_map(pieces.len(), threads, |i| {
+        let p0 = (pieces[i].0 * w).min(lim);
+        let p1 = (pieces[i].1 * w).min(lim);
         let mut marks = vec![0u64; (p1 - p0).div_ceil(64)];
         // dif[x] != 0: pixel x of this row differs from the pixel above; padded so windows read past the row
         let mut dif = vec![1u8; w + 16];
@@ -505,16 +510,21 @@ fn build_links<const PW: usize>(rgb: &[u8], step: usize, mask: &Mask, n: usize, 
         }
         marks
     });
+    let mut left = &marked[..];
+    let mut marks = Vec::with_capacity(nbands); // the pieces of each band
     let mut starts = vec![0];
-    for m in &marks {
-        starts.push(starts[starts.len() - 1] + m.iter().map(|x| x.count_ones() as usize).sum::<usize>());
+    for &(y0, y1) in ranges {
+        let (m, rest) = left.split_at((y1 - y0).div_ceil(64));
+        starts.push(starts[starts.len() - 1] + m.iter().flatten().map(|x| x.count_ones() as usize).sum::<usize>());
+        marks.push(m);
+        left = rest;
     }
     let mut ent = vec![(0u32, 0u32); starts[nbands]];
     // pass 2: write a band's entries. `head` has the latest entry of every bucket; `first` is called with
     // each entry whose bucket had none.
     let link = |b: usize, ent: &mut [(u32, u32)], head: &mut [u32], first: &mut dyn FnMut(u32, usize)| {
         let mut k = 0;
-        for (i, &word) in marks[b].iter().enumerate() {
+        for (i, &word) in marks[b].iter().flatten().enumerate() {
             let mut left = word;
             while left != 0 {
                 let q = from(b) + 64 * i + left.trailing_zeros() as usize;
@@ -1231,64 +1241,64 @@ fn encode_body_prof(rgb: &[u8], w: usize, h: usize, top: usize, prev: Option<&Fr
     let (dyb, dxb) = dist_esc_bits(w, top + h);
     let keep_dy = pick_kept(bands.iter().flat_map(|b| b.dy.iter()).map(|&v| v as usize), DY_ESC, dyb);
     let keep_dx = pick_kept(bands.iter().flat_map(|b| b.dx.iter()).map(|&v| v as usize), DX_ESC, dxb);
-    let rawls: Vec<Vec<u8>> = bands
-        .iter_mut()
-        .map(|b| {
-            // resolve S symbols and write RAWL in decode order: walking S, D, DY and DX tells where
-            // each literal escape and each match's raw bits go
-            let lit = std::mem::take(&mut b.lit);
-            let rawq = std::mem::take(&mut b.rawq);
-            let mut rawl = BitWriter::default();
-            let (mut li, mut q, mut di, mut dyi, mut dxi) = (0, 0, 0, 0, 0);
-            let raw = |rawl: &mut BitWriter, q: &mut usize| {
-                let e = rawq[*q];
-                rawl.put(e & 0xFF_FFFF, e >> 24);
-                *q += 1;
-            };
-            for s in b.s.iter_mut() {
-                let (ctx, v) = (*s & S_CTX, *s & !S_CTX);
-                if v == S_LIT {
-                    let r = cmap.get(lit[li]) as usize;
-                    li += 1;
-                    if r >= litn {
-                        rawl.put((r - litn) as u32, esc_bits);
-                    }
-                    *s = ctx | r.min(litn) as u16;
-                } else {
-                    let tok = (v & 0x3F) as u32;
-                    *s = ctx | (litn + 1 + tok as usize) as u16;
-                    if hybrid_extra_bits(tok) > 0 {
-                        raw(&mut rawl, &mut q);
-                    }
-                    if b.d[di] == 6 {
-                        // rare distance values are sent as escapes too (raw bits, no table entry)
-                        // escaped values use the width the image size allows
-                        let vy = b.dy[dyi] as usize;
-                        if vy == DY_ESC {
-                            rawl.put(rawq[q] & 0xFF_FFFF, dyb);
-                            q += 1;
-                        } else if !keep_dy[vy] {
-                            rawl.put(vy as u32, dyb);
-                            b.dy[dyi] = DY_ESC as u16;
-                        }
-                        let vx = b.dx[dxi] as usize;
-                        if vx == DX_ESC {
-                            rawl.put(rawq[q] & 0xFF_FFFF, dxb);
-                            q += 1;
-                        } else if !keep_dx[vx] {
-                            rawl.put(vx as u32, dxb);
-                            b.dx[dxi] = DX_ESC as u16;
-                        }
-                        dyi += 1;
-                        dxi += 1;
-                    }
-                    di += 1;
+    let cells: Vec<std::sync::Mutex<&mut BandSyms>> = bands.iter_mut().map(std::sync::Mutex::new).collect();
+    let rawls: Vec<Vec<u8>> = par_map(nbands, opt.threads, |bi| {
+        let b = &mut **cells[bi].lock().unwrap();
+        // resolve S symbols and write RAWL in decode order: walking S, D, DY and DX tells where
+        // each literal escape and each match's raw bits go
+        let lit = std::mem::take(&mut b.lit);
+        let rawq = std::mem::take(&mut b.rawq);
+        let mut rawl = BitWriter::default();
+        let (mut li, mut q, mut di, mut dyi, mut dxi) = (0, 0, 0, 0, 0);
+        let raw = |rawl: &mut BitWriter, q: &mut usize| {
+            let e = rawq[*q];
+            rawl.put(e & 0xFF_FFFF, e >> 24);
+            *q += 1;
+        };
+        for s in b.s.iter_mut() {
+            let (ctx, v) = (*s & S_CTX, *s & !S_CTX);
+            if v == S_LIT {
+                let r = cmap.get(lit[li]) as usize;
+                li += 1;
+                if r >= litn {
+                    rawl.put((r - litn) as u32, esc_bits);
                 }
+                *s = ctx | r.min(litn) as u16;
+            } else {
+                let tok = (v & 0x3F) as u32;
+                *s = ctx | (litn + 1 + tok as usize) as u16;
+                if hybrid_extra_bits(tok) > 0 {
+                    raw(&mut rawl, &mut q);
+                }
+                if b.d[di] == 6 {
+                    // rare distance values are sent as escapes too (raw bits, no table entry)
+                    // escaped values use the width the image size allows
+                    let vy = b.dy[dyi] as usize;
+                    if vy == DY_ESC {
+                        rawl.put(rawq[q] & 0xFF_FFFF, dyb);
+                        q += 1;
+                    } else if !keep_dy[vy] {
+                        rawl.put(vy as u32, dyb);
+                        b.dy[dyi] = DY_ESC as u16;
+                    }
+                    let vx = b.dx[dxi] as usize;
+                    if vx == DX_ESC {
+                        rawl.put(rawq[q] & 0xFF_FFFF, dxb);
+                        q += 1;
+                    } else if !keep_dx[vx] {
+                        rawl.put(vx as u32, dxb);
+                        b.dx[dxi] = DX_ESC as u16;
+                    }
+                    dyi += 1;
+                    dxi += 1;
+                }
+                di += 1;
             }
-            debug_assert_eq!(q, rawq.len());
-            rawl.finish()
-        })
-        .collect();
+        }
+        debug_assert_eq!(q, rawq.len());
+        rawl.finish()
+    });
+    drop(cells);
     // 5. tables (shared by all bands)
     let mut cnts: Vec<Vec<u64>> = (0..2u8)
         .map(|c| counts_of(s_alpha, bands.iter().flat_map(|b| b.s.iter()).filter(|&&s| (s >> 15) as u8 == c).map(|&s| (s & !S_CTX) as usize)))
@@ -1355,7 +1365,7 @@ fn encode_body_prof(rgb: &[u8], w: usize, h: usize, top: usize, prev: Option<&Fr
     out.push(opt.band_log2);
     out.push(fast as u8);
     // palette: raw, or against the previous frame's palette when that is smaller
-    let mut pal_bytes: Vec<u8> = pal.iter().flat_map(|&(k, _)| k.to_le_bytes()[..pw].to_vec()).collect();
+    let mut pal_bytes: Vec<u8> = pal.iter().flat_map(|&(k, _)| k.to_le_bytes().into_iter().take(pw)).collect();
     if let Some(p) = prev {
         let mut d = Vec::new();
         write_pal_delta(&mut d, &pal, &p.pal, pw);
@@ -2202,6 +2212,20 @@ mod tests {
         }
         check
     }
+    #[test]
+    fn mask_sets_exactly_the_tile() {
+        // rectangles within one word, across words, and ending on a word
+        for (w, x0, tw) in [(300usize, 0usize, 128usize), (300, 256, 44), (130, 128, 2), (64, 0, 64), (70, 3, 1)] {
+            let r = TileRect { x0, y0: 2, tw, th: 3 };
+            let mut m = Mask::new(w * 7);
+            m.set_rect(w, &r);
+            for i in 0..w * 7 {
+                let (x, y) = (i % w, i / w);
+                assert_eq!(m.get(i), (x0..x0 + tw).contains(&x) && (2..5).contains(&y), "width {w}, pixel {x},{y}");
+            }
+        }
+    }
+
     #[test]
     fn a_frame_that_fails_its_check_is_coded_again() {
         let (w, h) = (160, 96);
